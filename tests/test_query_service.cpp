@@ -198,3 +198,62 @@ TEST_CASE("Quoted semicolons and comments do not split statements", "[query][scr
   REQUIRE(outcome.changes == 1);
   REQUIRE(outcome.result.row(0)[0].to_display_string() == "[bracketed]");
 }
+
+TEST_CASE("A result set larger than the budget is cut and says so", "[query][budget]") {
+  TempDatabase fixture{"query_budget_rows"};
+  auto& database = fixture.get();
+  database.execute("CREATE TABLE big (id INTEGER PRIMARY KEY, payload TEXT)");
+  database.execute("WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM c WHERE i < 5000)"
+                   " INSERT INTO big (payload) SELECT 'row ' || i FROM c");
+
+  dbexplorer::services::QueryService limited{database,
+                                             dbexplorer::services::QueryLimits{100, 0}};
+  const auto outcome = limited.run("SELECT * FROM big");
+  REQUIRE_FALSE(outcome.failed());
+  REQUIRE(outcome.result.rows.size() == 100);
+  REQUIRE(outcome.truncated);
+  REQUIRE(outcome.truncation_reason == "rows");
+  REQUIRE(outcome.rows_dropped > 0);
+  REQUIRE(outcome.rows_dropped < 5000);
+
+  // The same query without a budget keeps everything.
+  dbexplorer::services::QueryService unlimited{database,
+                                               dbexplorer::services::QueryLimits::unlimited()};
+  REQUIRE_FALSE(unlimited.run("SELECT * FROM big").truncated);
+}
+
+TEST_CASE("A byte budget bounds wide rows too", "[query][budget]") {
+  TempDatabase fixture{"query_budget_bytes"};
+  auto& database = fixture.get();
+  database.execute("CREATE TABLE wide (id INTEGER PRIMARY KEY, blob_col BLOB)");
+  const std::vector<unsigned char> payload(4096, 0x41);
+  for (int i = 1; i <= 20; ++i) {
+    database.execute("INSERT INTO wide (id, blob_col) VALUES (?, ?)",
+                     {dbexplorer::database::SqlValue{static_cast<long long>(i)},
+                      dbexplorer::database::SqlValue{payload}});
+  }
+  // 8 rows of 4 KiB is the ceiling: the ninth would pass it.
+  dbexplorer::services::QueryService limited{database,
+                                             dbexplorer::services::QueryLimits{0, 8 * 4096}};
+  const auto outcome = limited.run("SELECT * FROM wide");
+  REQUIRE_FALSE(outcome.failed());
+  REQUIRE(outcome.result.rows.size() <= 8);
+  REQUIRE(outcome.truncated);
+  REQUIRE(outcome.truncation_reason == "bytes");
+}
+
+TEST_CASE("The budget never changes what a DML statement does", "[query][budget]") {
+  TempDatabase fixture{"query_budget_dml"};
+  auto& database = fixture.get();
+  database.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, name TEXT)");
+  database.execute("WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM c WHERE i < 300)"
+                   " INSERT INTO t (name) SELECT 'n' || i FROM c");
+
+  dbexplorer::services::QueryService limited{database,
+                                             dbexplorer::services::QueryLimits{1, 1}};
+  const auto outcome = limited.run("DELETE FROM t WHERE id <= 250");
+  REQUIRE_FALSE(outcome.failed());
+  REQUIRE(outcome.changes == 250);
+  REQUIRE_FALSE(outcome.truncated);
+  REQUIRE(database.execute("SELECT COUNT(*) FROM t").row(0)[0].as_integer().value_or(0) == 50);
+}

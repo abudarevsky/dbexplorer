@@ -1,11 +1,13 @@
 #pragma once
 
 #include <cstddef>
+#include <memory>
 #include <filesystem>
 #include <string>
 #include <vector>
 
 #include "dbexplorer/database/database.hpp"
+#include "dbexplorer/services/cancellation.hpp"
 #include "dbexplorer/services/export_options.hpp"
 #include "dbexplorer/services/table_data_service.hpp"
 
@@ -23,7 +25,11 @@ struct TransferResult {
   std::size_t rows_attempted = 0;
   // Problems that were reported to the user; empty means success.
   std::vector<std::string> warnings;
-  [[nodiscard]] bool failed() const { return !warnings.empty(); }
+  // True when the operation stopped because a cancellation token was set. It is
+  // a separate fact from failure: a cancelled import committed nothing on
+  // purpose, and a cancelled export left a partial file behind on purpose.
+  bool cancelled = false;
+  [[nodiscard]] bool failed() const { return !warnings.empty() || cancelled; }
 };
 
 // How a CSV import treats its input.
@@ -45,6 +51,10 @@ struct CsvImportOptions {
 
   std::size_t max_record_bytes = 8u * 1024u * 1024u;
   std::size_t max_field_bytes = 1u * 1024u * 1024u;
+
+  // Checked between records. Setting it stops the import, which then rolls the
+  // whole file back instead of leaving a partial table behind.
+  std::shared_ptr<CancellationToken> cancellation = make_cancellation_token();
 };
 
 // CSV / JSON export and CSV import.

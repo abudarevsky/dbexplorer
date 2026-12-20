@@ -1,7 +1,9 @@
 #include "dbexplorer/ui/app.hpp"
+#include "dbexplorer/ui/table_layout.hpp"
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 #include <cstdio>
 #include <numeric>
 #include <utility>
@@ -18,7 +20,6 @@ namespace {
 constexpr int kSidebarWidth = 30;
 constexpr int kRowNumberWidth = 6;
 // Columns kept visible around the selection while scrolling horizontally.
-constexpr int kVisibleColumnWindow = 8;
 constexpr std::size_t kMinColumnWidth = 4;
 constexpr std::size_t kMaxColumnWidth = 48;
 // Terminal rows consumed by borders, the grid header, separators and the bar.
@@ -32,26 +33,9 @@ using ftxui::Elements;
 // Truncates text to `width` UTF-8 characters and pads it so that every cell of
 // a column occupies exactly the same width.
 std::string fit_text(const std::string& text, std::size_t width, bool align_right) {
-  std::size_t end = 0;
-  std::size_t count = 0;
-  while (end < text.size() && count < width) {
-    const unsigned char c = static_cast<unsigned char>(text[end]);
-    std::size_t sequence = 1;
-    if ((c & 0xE0) == 0xC0) sequence = 2;
-    else if ((c & 0xF0) == 0xE0) sequence = 3;
-    else if ((c & 0xF8) == 0xF0) sequence = 4;
-    if (end + sequence > text.size()) break;
-    end += sequence;
-    ++count;
-  }
-
-  std::string out = text.substr(0, end);
-  if (count < width) {
-    const std::size_t padding = width - count;
-    out = align_right ? std::string(padding, ' ') + out
-                      : out + std::string(padding, ' ');
-  }
-  return out;
+  // Widths are terminal cells, not bytes: CJK and emoji are two cells wide and
+  // a combining mark is none, so counting characters would misalign every row.
+  return table_layout::fit_to_cells(text, width, align_right);
 }
 
 std::string object_glyph(models::ObjectKind kind) {
@@ -120,7 +104,8 @@ std::vector<std::string> split_lines(const std::string& text) {
 App::App(std::filesystem::path database_path, bool read_only) : read_only_(read_only) {
   database_ = database::make_sqlite_database();
   schema_service_ = std::make_unique<services::SchemaService>(*database_);
-  table_data_ = std::make_unique<services::TableDataService>(*database_);
+  schema_cache_ = std::make_unique<services::SchemaCache>(*schema_service_);
+  table_data_ = std::make_unique<services::TableDataService>(*database_, schema_cache_.get());
   query_service_ = std::make_unique<services::QueryService>(*database_);
   editor_ = std::make_unique<services::DataEditor>(*database_, *schema_service_);
   database_service_ = std::make_unique<services::DatabaseService>(*database_);
@@ -192,7 +177,9 @@ std::string App::status_text() const {
 
 void App::refresh_objects() {
   const int previous = selected_object_;
-  objects_ = schema_service_->list_all_objects();
+  // An explicit refresh (F5) is the user asking for fresh metadata.
+  schema_cache_->invalidate();
+  objects_ = schema_cache_->objects();
   schema_loaded_ = false;
   if (objects_.empty()) {
     selected_object_ = -1;
@@ -249,6 +236,9 @@ void App::reload_page() {
   request.sort_column = sort_column_;
   request.sort_direction = sort_direction_;
   request.filter = filter_applied_;
+  // A filtered count cannot be cached: it depends on the filter text. Without a
+  // filter the cached total avoids a COUNT(*) scan on every navigation.
+  if (filter_applied_.empty()) request.known_total_rows = schema_cache_->row_count(request.table);
   try {
     page_ = table_data_->fetch_page(request);
     selected_row_ =
@@ -266,7 +256,7 @@ void App::load_schema() {
   if (!has_selection()) return;
   try {
     table_schema_ =
-        schema_service_->describe_table(objects_[static_cast<std::size_t>(selected_object_)].name);
+        schema_cache_->describe(objects_[static_cast<std::size_t>(selected_object_)].name);
     schema_loaded_ = true;
     schema_scroll_ = 0;
   } catch (const database::DatabaseError& error) {
@@ -323,6 +313,14 @@ void App::execute_query() {
   query_changes_ = outcome.changes;
   query_elapsed_ms_ = outcome.elapsed_milliseconds;
   query_errors_ = outcome.errors;
+  query_truncation_notice_.clear();
+  if (outcome.truncated) {
+    query_truncation_notice_ =
+        "Result truncated: only the first " + std::to_string(outcome.result.rows.size()) + " row(s)" +
+        (outcome.truncation_reason == "bytes" ? " fit the memory budget" : " are shown") +
+        (outcome.rows_dropped > 0 ? " (about " + std::to_string(outcome.rows_dropped) + " more)" : "") +
+        " — add LIMIT or raise the query budget";
+  }
   query_executed_ = true;
   apply_query_result(outcome.result, "");
 
@@ -341,6 +339,7 @@ void App::execute_query() {
     summary = std::to_string(query_result_.total_rows) + " rows returned";
   }
   summary += " in " + format_milliseconds(outcome.elapsed_milliseconds) + " ms";
+  if (outcome.truncated) summary += "  (truncated: add LIMIT for the rest)";
   if (outcome.statements.size() > 1) {
     summary += "  (" + std::to_string(outcome.succeeded) + "/" +
                std::to_string(outcome.statements.size()) + " statements)";
@@ -364,6 +363,15 @@ App::UiSnapshot App::snapshot() const {
   state.query_rows = query_result_.rows.size();
   state.query_changes = query_changes_;
   state.query_errors = query_errors_;
+  state.query_truncation_notice = query_truncation_notice_;
+  state.help_open = overlay_ == Overlay::Help;
+  state.help_scroll = help_scroll_;
+  {
+    // The results pane, so a test can check the column window it would draw.
+    const auto plan = grid_plan(query_result_, query_selected_column_, query_column_offset_);
+    state.query_first_visible_column = static_cast<int>(plan.first_column);
+    state.query_visible_columns = static_cast<int>(plan.widths.size());
+  }
   for (const auto& object : objects_) state.object_names.push_back(object.name);
   return state;
 }
@@ -389,7 +397,8 @@ const services::PageResult& App::export_source() const {
 // the object list, and a stale list is worse than an extra query.
 void App::refresh_objects_after_script() {
   try {
-    objects_ = schema_service_->list_all_objects();
+    schema_cache_->invalidate();
+    objects_ = schema_cache_->objects();
   } catch (const database::DatabaseError&) {
     // Leaving the previous list in place is harmless; the next navigation
     // refreshes it anyway.
@@ -416,6 +425,11 @@ void App::move_object_selection(int delta) {
   select_object(static_cast<std::size_t>(next));
 }
 
+void App::set_terminal_size(int width, int height) {
+  term_width_ = std::max(1, width);
+  term_height_ = std::max(1, height);
+}
+
 void App::move_row_selection(int delta) {
   if (page_.rows.empty()) return;
   selected_row_ = std::clamp(selected_row_ + delta, 0, static_cast<int>(page_.rows.size()) - 1);
@@ -425,13 +439,15 @@ void App::move_column_selection(int delta) {
   if (page_.columns.empty()) return;
   selected_column_ =
       std::clamp(selected_column_ + delta, 0, static_cast<int>(page_.columns.size()) - 1);
-  // Keep the selection inside the horizontally scrolled window.
-  if (selected_column_ < column_offset_) column_offset_ = selected_column_;
-  if (selected_column_ >= column_offset_ + kVisibleColumnWindow) {
-    column_offset_ = selected_column_ - kVisibleColumnWindow + 1;
-  }
-  column_offset_ = std::clamp(column_offset_, 0,
-                              std::max(0, static_cast<int>(page_.columns.size()) - 1));
+  // The window is whatever fits the terminal, so the selection is kept visible by
+  // asking the planner rather than by assuming a fixed number of columns.
+  column_offset_ = static_cast<int>(grid_plan(page_, selected_column_, 0).first_column);
+}
+
+// How many columns fit right now; used as the page step for sideways scrolling.
+int App::visible_column_count(const services::PageResult& data) const {
+  const auto plan = grid_plan(data, selected_column_, column_offset_);
+  return std::max(1, static_cast<int>(plan.widths.size()));
 }
 
 void App::scroll_columns(int delta) {
@@ -567,6 +583,7 @@ void App::inspect_selected_value() {
   inspector_text_ = page_.columns[static_cast<std::size_t>(selected_column_)].name + ":\n" +
                     (value.is_null() ? std::string{"NULL"} : value.to_display_string());
   overlay_ = Overlay::Inspect;
+  inspector_scroll_ = 0;
 }
 
 bool App::editing_allowed() const {
@@ -957,29 +974,47 @@ void App::submit_confirm(bool accept) {
 // --- rendering -------------------------------------------------------------
 
 std::vector<std::size_t> App::compute_column_widths(const services::PageResult& data) const {
-  const int separators = static_cast<int>(data.columns.size()) + 1;
-  int available = term_width_ - kSidebarWidth - 6 - kRowNumberWidth - separators;
-  if (view_ == View::Editor) available = term_width_ - 6 - kRowNumberWidth - separators;
-  available = std::max(available, static_cast<int>(kMinColumnWidth));
-
+  // Natural widths, in terminal cells. Fitting them into the terminal is the
+  // planner's job, so this only measures what the data would like.
   std::vector<std::size_t> widths(data.columns.size(), kMinColumnWidth);
   for (std::size_t column = 0; column < data.columns.size(); ++column) {
-    std::size_t width = data.columns[column].name.size();
+    std::size_t width = table_layout::text_cells(data.columns[column].name);
     for (const auto& row : data.rows) {
       if (column >= row.size()) continue;
-      width = std::max(width, row[column].to_display_string().size());
+      width = std::max(width, table_layout::text_cells(row[column].to_display_string()));
     }
     widths[column] = std::clamp(width, kMinColumnWidth, kMaxColumnWidth);
   }
-
-  auto total = std::accumulate(widths.begin(), widths.end(), std::size_t{0});
-  while (static_cast<int>(total) > available) {
-    const auto widest = std::max_element(widths.begin(), widths.end());
-    if (widest == widths.end() || *widest <= kMinColumnWidth) break;
-    total -= *widest - kMinColumnWidth;
-    *widest = kMinColumnWidth;
-  }
   return widths;
+}
+
+// Cells left for the grid body after the sidebar, the row-number gutter and the
+// borders. The planner adds the column separators itself.
+std::size_t App::grid_available_cells() const {
+  int chrome = kRowNumberWidth + 4;
+  if (view_ != View::Editor) chrome += kSidebarWidth + 2;
+  const int available = term_width_ - chrome;
+  return static_cast<std::size_t>(std::max(1, available));
+}
+
+// Plans which columns are visible for the grid or the query results.
+table_layout::ColumnPlan App::grid_plan(const services::PageResult& data,
+                                        int selected_column, int column_offset) const {
+  const std::vector<std::size_t> natural = compute_column_widths(data);
+  auto plan = table_layout::plan_columns(
+      natural, grid_available_cells(),
+      static_cast<std::size_t>(std::max(0, selected_column)));
+  // An explicit sideways scroll (PageUp/PageDown) moves the window; moving the
+  // selection follows it.
+  if (column_offset > 0 && !plan.empty()) {
+    const std::size_t start = std::min<std::size_t>(
+        static_cast<std::size_t>(column_offset), natural.size() - plan.widths.size());
+    plan = table_layout::plan_columns(
+        std::vector<std::size_t>(natural.begin() + static_cast<long>(start), natural.end()),
+        grid_available_cells(), 0);
+    plan.first_column = start;
+  }
+  return plan;
 }
 
 ftxui::Element App::render_sidebar() const {
@@ -1016,21 +1051,24 @@ ftxui::Element App::render_sidebar() const {
 ftxui::Element App::render_grid_header(
     const services::PageResult& data, const std::vector<std::size_t>& widths,
     const std::optional<std::string>& sort_column,
-    services::SortDirection sort_direction, int selected_column, int column_offset) const {
+    services::SortDirection sort_direction, int selected_column, int first_column,
+    int last_column) const {
   Elements cells;
   cells.push_back(ftxui::text(fit_text("#", kRowNumberWidth, true) + " ") | ftxui::bold |
                   ftxui::color(ftxui::Color::White));
 
-  // Same start as render_grid_row: a header that ignored the offset would
+  // Same window as render_grid_row: a header that ignored the offset would
   // label the wrong column as soon as the grid is scrolled sideways.
-  for (std::size_t column = static_cast<std::size_t>(std::max(0, column_offset));
-       column < data.columns.size(); ++column) {
-    const bool active = static_cast<int>(column) == selected_column;
+  for (int column = std::max(0, first_column);
+       column < std::min(last_column, static_cast<int>(data.columns.size())); ++column) {
+    const bool active = column == selected_column;
     const bool sorted = sort_column.has_value() && *sort_column == data.columns[column].name;
     std::string label = data.columns[column].name;
     if (sorted) label += sort_direction == services::SortDirection::Descending ? " v" : " ^";
 
-    Element cell = ftxui::text(" " + fit_text(label, widths[column], false)) | ftxui::bold;
+    Element cell =
+        ftxui::text(" " + fit_text(label, widths[static_cast<std::size_t>(column)], false)) |
+        ftxui::bold;
     cell = active ? cell | ftxui::color(ftxui::Color::Black) |
                         ftxui::bgcolor(ftxui::Color::Cyan) | ftxui::underlined
                   : cell | ftxui::color(ftxui::Color::CyanLight);
@@ -1042,7 +1080,7 @@ ftxui::Element App::render_grid_header(
 ftxui::Element App::render_grid_row(
     const services::PageResult& data, const std::vector<std::size_t>& widths,
     std::size_t row_index, long long first_row_number, int selected_row, int selected_column,
-    bool highlight_column, int column_offset) const {
+    bool highlight_column, int first_column, int last_column) const {
   const auto& row = data.row(row_index);
   const bool selected = static_cast<int>(row_index) == selected_row;
 
@@ -1050,12 +1088,12 @@ ftxui::Element App::render_grid_row(
   const std::string row_number = std::to_string(first_row_number + static_cast<long long>(row_index));
   cells.push_back(ftxui::text(fit_text(row_number, kRowNumberWidth, true) + " ") | ftxui::dim);
 
-  for (std::size_t column = static_cast<std::size_t>(std::max(0, column_offset));
-       column < widths.size() && column < row.size(); ++column) {
-    const auto& value = row[column];
-    const bool numeric = column_is_numeric(data.columns[column].declared_type);
-    Element cell =
-        ftxui::text(" " + fit_text(value.to_display_string(), widths[column], numeric));
+  for (int column = std::max(0, first_column);
+       column < std::min(last_column, static_cast<int>(row.size())); ++column) {
+    const auto& value = row[static_cast<std::size_t>(column)];
+    const bool numeric = column_is_numeric(data.columns[static_cast<std::size_t>(column)].declared_type);
+    Element cell = ftxui::text(
+        " " + fit_text(value.to_display_string(), widths[static_cast<std::size_t>(column)], numeric));
 
     switch (value.type()) {
       case database::SqlType::Null:
@@ -1073,7 +1111,7 @@ ftxui::Element App::render_grid_row(
     }
 
     if (selected) cell = cell | ftxui::bgcolor(ftxui::Color::Blue);
-    if (highlight_column && static_cast<int>(column) == selected_column) {
+    if (highlight_column && column == selected_column) {
       cell = cell | ftxui::bold | ftxui::color(ftxui::Color::White);
     }
     cells.push_back(cell);
@@ -1099,7 +1137,13 @@ ftxui::Element App::render_grid(const services::PageResult& data, const std::str
     return panel | ftxui::flex;
   }
 
-  const std::vector<std::size_t> widths = compute_column_widths(data);
+  const auto plan = grid_plan(data, selected_column, column_offset);
+  std::vector<std::size_t> widths(data.columns.size(), kMinColumnWidth);
+  for (std::size_t i = 0; i < plan.widths.size(); ++i) {
+    widths[plan.first_column + i] = plan.widths[i];
+  }
+  const int first_column = static_cast<int>(plan.first_column);
+  const int last_column = first_column + static_cast<int>(plan.widths.size());
   const int visible = std::max(1, term_height_ - kChromeHeight);
   int first = 0;
   if (selected_row >= visible) first = selected_row - visible + 1;
@@ -1107,12 +1151,12 @@ ftxui::Element App::render_grid(const services::PageResult& data, const std::str
 
   Elements lines;
   lines.push_back(render_grid_header(data, widths, sort_column, sort_direction, selected_column,
-                                     column_offset));
+                                     first_column, last_column));
   lines.push_back(ftxui::separatorLight());
   const long long base = data.page_size > 0 ? data.page * data.page_size : 0;
   for (int i = first; i < last; ++i) {
     lines.push_back(render_grid_row(data, widths, static_cast<std::size_t>(i), base, selected_row,
-                                    selected_column, focused, column_offset));
+                                    selected_column, focused, first_column, last_column));
   }
   for (int i = last; i < first + visible; ++i) lines.push_back(ftxui::text(""));
 
@@ -1183,9 +1227,20 @@ ftxui::Element App::render_database_info() const {
 
 ftxui::Element App::render_inspector() const {
   const auto lines = split_lines(inspector_text_);
+  // A long value (a BLOB description, a wide row) does not fit a short terminal;
+  // the pane scrolls instead of cutting the value off silently.
+  const int visible = std::max(1, term_height_ - 5);
+  inspector_scroll_ = std::clamp(inspector_scroll_, 0, std::max(0, static_cast<int>(lines.size()) - 1));
+  const int from = std::min(inspector_scroll_, std::max(0, static_cast<int>(lines.size()) - visible));
   Elements body;
-  for (const std::string& line : lines) {
-    body.push_back(ftxui::text(" " + line));
+  for (std::size_t i = from; i < lines.size() && static_cast<int>(i) < from + visible; ++i) {
+    body.push_back(ftxui::text(" " + lines[i]));
+  }
+  if (static_cast<int>(lines.size()) > visible) {
+    body.push_back(ftxui::text(" " + std::to_string(from + 1) + "-" +
+                               std::to_string(std::min<int>(lines.size(), from + visible)) +
+                               " of " + std::to_string(lines.size()) + "  (Up/Down to scroll)") |
+                  ftxui::dim);
   }
   ftxui::Element box = ftxui::vbox({
                            ftxui::text(" Full value ") | ftxui::bold |
@@ -1314,6 +1369,9 @@ ftxui::Element App::render_editor() const {
       title = " Results (" + std::to_string(query_changes_) + " rows changed, " +
               format_milliseconds(query_elapsed_ms_) + " ms)";
     }
+    if (!query_truncation_notice_.empty()) {
+      title += "  [truncated]";
+    }
     results = render_grid(query_result_, title, query_selected_row_, query_selected_column_,
                           std::nullopt, services::SortDirection::Ascending,
                           query_pane_focused_, query_column_offset_);
@@ -1418,7 +1476,7 @@ ftxui::Element App::render_history_overlay() const {
   return ftxui::dbox({ftxui::filler(), box, ftxui::filler()});
 }
 
-ftxui::Element App::render_schema() {
+ftxui::Element App::render_schema() const {
   if (!schema_loaded_) {
     Element panel = ftxui::vbox({ftxui::text(" No structure available ")}) | ftxui::borderLight;
     return panel | ftxui::flex;
@@ -1458,7 +1516,7 @@ ftxui::Element App::render_schema() {
 
   lines.push_back(ftxui::separatorLight());
   lines.push_back(ftxui::text(" INDEXES ") | ftxui::bold | ftxui::color(ftxui::Color::Cyan));
-  const auto indexes = schema_service_->list_index_details(table_schema_.name);
+  const auto& indexes = schema_cache_->indexes_for(table_schema_.name);
   if (indexes.empty()) {
     lines.push_back(ftxui::text("    none") | ftxui::dim);
   } else {
@@ -1474,7 +1532,7 @@ ftxui::Element App::render_schema() {
 
   lines.push_back(ftxui::separatorLight());
   lines.push_back(ftxui::text(" TRIGGERS ") | ftxui::bold | ftxui::color(ftxui::Color::Cyan));
-  const auto triggers = schema_service_->list_triggers_for(table_schema_.name);
+  const auto& triggers = schema_cache_->triggers_for(table_schema_.name);
   if (triggers.empty()) {
     lines.push_back(ftxui::text("    none") | ftxui::dim);
   } else {
@@ -1551,7 +1609,22 @@ ftxui::Element App::render_help() const {
       ftxui::text(" Press any key to close ") | ftxui::dim,
   };
 
-  Element box = ftxui::vbox(std::move(lines)) | ftxui::borderDouble |
+  // The shortcut list is longer than a small terminal is tall, so it scrolls.
+  const int visible = std::max(1, term_height_ - 5);
+  help_scroll_ = std::clamp(help_scroll_, 0, std::max(0, static_cast<int>(lines.size()) - 1));
+  const int from = std::min(help_scroll_, std::max(0, static_cast<int>(lines.size()) - visible));
+  Elements window;
+  for (std::size_t i = from; i < lines.size() && static_cast<int>(i) < from + visible; ++i) {
+    window.push_back(lines[i]);
+  }
+  if (static_cast<int>(lines.size()) > visible) {
+    window.push_back(ftxui::text(" Up/Down scroll (" + std::to_string(from + 1) + "-" +
+                                 std::to_string(std::min<int>(lines.size(), from + visible)) +
+                                 " of " + std::to_string(lines.size()) + ")") |
+                     ftxui::dim);
+  }
+
+  Element box = ftxui::vbox(std::move(window)) | ftxui::borderDouble |
                 ftxui::size(ftxui::WIDTH, ftxui::EQUAL, kHelpWidth);
   return ftxui::dbox({ftxui::filler(), box, ftxui::filler()});
 }
@@ -1783,10 +1856,8 @@ void App::move_query_selection(int delta_row, int delta_column) {
   if (!query_result_.columns.empty()) {
     query_selected_column_ = std::clamp(query_selected_column_ + delta_column, 0,
                                         static_cast<int>(query_result_.columns.size()) - 1);
-    if (query_selected_column_ < query_column_offset_) query_column_offset_ = query_selected_column_;
-    if (query_selected_column_ >= query_column_offset_ + kVisibleColumnWindow) {
-      query_column_offset_ = query_selected_column_ - kVisibleColumnWindow + 1;
-    }
+    query_column_offset_ =
+        static_cast<int>(grid_plan(query_result_, query_selected_column_, 0).first_column);
   } else {
     query_selected_column_ = 0;
     query_column_offset_ = 0;
@@ -1823,11 +1894,11 @@ bool App::handle_query_result_event(const ftxui::Event& event) {
     return true;
   }
   if (event == ftxui::Event::ArrowLeftCtrl) {
-    scroll_query_columns(-kVisibleColumnWindow);
+    scroll_query_columns(-visible_column_count(query_result_));
     return true;
   }
   if (event == ftxui::Event::ArrowRightCtrl) {
-    scroll_query_columns(kVisibleColumnWindow);
+    scroll_query_columns(visible_column_count(query_result_));
     return true;
   }
   if (event == ftxui::Event::Home) {
@@ -1854,6 +1925,7 @@ bool App::handle_query_result_event(const ftxui::Event& event) {
     inspector_text_ = query_result_.columns[static_cast<std::size_t>(query_selected_column_)].name +
                       ":\n" + (value.is_null() ? std::string{"NULL"} : value.to_display_string());
     overlay_ = Overlay::Inspect;
+  inspector_scroll_ = 0;
     return true;
   }
   return false;
@@ -2055,11 +2127,11 @@ bool App::handle_browser_event(const ftxui::Event& event) {
     return true;
   }
   if (event == ftxui::Event::ArrowLeftCtrl) {
-    scroll_columns(-kVisibleColumnWindow);
+    scroll_columns(-visible_column_count(page_));
     return true;
   }
   if (event == ftxui::Event::ArrowRightCtrl) {
-    scroll_columns(kVisibleColumnWindow);
+    scroll_columns(visible_column_count(page_));
     return true;
   }
   if (event == ftxui::Event::ArrowUpCtrl) {
@@ -2129,10 +2201,28 @@ bool App::dispatch_event(const ftxui::Event& event) {
   }
   if (event == ftxui::Event::F1) {
     overlay_ = overlay_ == Overlay::Help ? Overlay::None : Overlay::Help;
+    help_scroll_ = 0;
     return true;
   }
   if (overlay_ == Overlay::Help) {
-    overlay_ = Overlay::None;
+    // Scrolling is what the arrow keys do while the help is open; anything else
+    // closes it, as the footer says.
+    if (event == ftxui::Event::ArrowUp) {
+      help_scroll_ = std::max(0, help_scroll_ - 1);
+    } else if (event == ftxui::Event::ArrowDown) {
+      help_scroll_ += 1;
+    } else if (event == ftxui::Event::PageUp) {
+      help_scroll_ = std::max(0, help_scroll_ - std::max(1, term_height_ - 5));
+    } else if (event == ftxui::Event::PageDown) {
+      help_scroll_ += std::max(1, term_height_ - 5);
+    } else if (event == ftxui::Event::Home) {
+      help_scroll_ = 0;
+    } else if (event == ftxui::Event::End) {
+      help_scroll_ = std::numeric_limits<int>::max();
+    } else {
+      overlay_ = Overlay::None;
+      help_scroll_ = 0;
+    }
     return true;
   }
   if (overlay_ == Overlay::History) return handle_history_event(event);
@@ -2175,6 +2265,21 @@ bool App::dispatch_event(const ftxui::Event& event) {
       set_status("");
     } else {
       load_database_info();
+    }
+    return true;
+  }
+  if (overlay_ == Overlay::Inspect &&
+      (event == ftxui::Event::ArrowUp || event == ftxui::Event::ArrowDown ||
+       event == ftxui::Event::PageUp || event == ftxui::Event::PageDown)) {
+    // The inspector stays modal, but a long value has to be readable: the arrow
+    // keys scroll it instead of moving the selection behind it.
+    const int step = event == ftxui::Event::PageUp || event == ftxui::Event::PageDown
+                         ? std::max(1, term_height_ - 5)
+                         : 1;
+    if (event == ftxui::Event::ArrowUp || event == ftxui::Event::PageUp) {
+      inspector_scroll_ = std::max(0, inspector_scroll_ - step);
+    } else {
+      inspector_scroll_ += step;
     }
     return true;
   }

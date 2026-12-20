@@ -356,6 +356,16 @@ TransferResult ExportService::table_to_csv(const std::string& table,
   long long written = 0;
   std::vector<database::SqlValue> row;
   while (max_rows <= 0 || written < max_rows) {
+    if (options.cancellation != nullptr && options.cancellation->cancelled()) {
+      // The file keeps what was written and the transaction is closed, so the
+      // result describes a truncated export rather than a complete one.
+      session.commit();
+      result.rows = static_cast<std::size_t>(written);
+      result.cancelled = true;
+      result.warnings.push_back("Export cancelled after " + std::to_string(written) +
+                                " row(s): the file is incomplete");
+      return result;
+    }
     bool ok = false;
     try {
       ok = cursor->next(row);
@@ -478,6 +488,14 @@ TransferResult ExportService::csv_to_table(const std::string& table,
   try {
     CsvRecord row;
     while (reader.next(row)) {
+      if (options.cancellation != nullptr && options.cancellation->cancelled()) {
+        session.rollback();
+        result.cancelled = true;
+        result.warnings.push_back("Import cancelled after " +
+                                  std::to_string(result.rows_attempted) +
+                                  " record(s): nothing was committed");
+        return result;
+      }
       if (row.fields.size() != targets.size()) {
         throw database::DatabaseError(
             "Record " + std::to_string(row.start_line) + " has " +

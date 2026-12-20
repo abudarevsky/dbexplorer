@@ -43,6 +43,7 @@ add_library(dbexplorer_core STATIC
   src/services/query_history.cpp
   src/services/query_service.cpp
   src/services/schema_service.cpp
+  src/services/schema_cache.cpp
   src/services/sql_statements.cpp
   src/services/table_data_service.cpp
   src/services/csv_record.cpp
@@ -59,6 +60,7 @@ target_compile_features(dbexplorer_core PUBLIC cxx_std_20)
 # terminal: the tests drive the same dispatch the screen loop uses.
 add_library(dbexplorer_ui
   src/ui/app.cpp
+  src/ui/table_layout.cpp
 )
 target_link_libraries(dbexplorer_ui PUBLIC
   dbexplorer_core
@@ -82,8 +84,11 @@ add_executable(dbexplorer_tests
   tests/test_export_service.cpp
   tests/test_query_service.cpp
   tests/test_schema_service.cpp
+  tests/test_schema_cache.cpp
   tests/test_script_scanner.cpp
   tests/test_ui_keyboard.cpp
+  tests/test_table_layout.cpp
+  tests/test_performance_budget.cpp
   tests/test_table_data_service.cpp
   tests/test_transaction.cpp
   tests/test_sqlite_boundary.cpp

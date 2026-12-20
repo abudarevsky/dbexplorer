@@ -35,3 +35,7 @@ streaming via a lazy row cursor.
 `phase-10/notes.md` — SQL execution: parser-owned script boundaries via a
 streaming scanner, stop-on-first-error policy, per-statement results and correct
 change attribution, a query result pane with its own selection and export source.
+
+`phase-11/notes.md` — responsiveness: schema caching with DDL invalidation, no
+per-navigation recount, bounded query result retention, terminal-cell column
+layout, scrolling overlays, cooperative cancellation and measured budgets.

@@ -2,6 +2,7 @@
 
 #include <sqlite3.h>
 
+#include <functional>
 #include <utility>
 
 #include "dbexplorer/database/database_error.hpp"
@@ -260,14 +261,19 @@ class ScanCursor final : public RowCursor {
       }
       if (rc == SQLITE_DONE) {
         done_ = true;
+        if (on_finish_) on_finish_();
         return false;
       }
       done_ = true;
+      if (on_finish_) on_finish_();
       throw_sql_error(handle_, sql_, rc);
     }
   }
 
   std::string sql_;
+  // Called once the statement is finished, so a caller that uses `scan()`
+  // directly still gets a correct change count.
+  std::function<void()> on_finish_;
 
  private:
   sqlite3* handle_;
@@ -275,6 +281,11 @@ class ScanCursor final : public RowCursor {
   bool done_ = false;
 };
 
+}  // namespace
+
+namespace {
+// Defined below with the other statement helpers.
+std::string leading_keyword(std::string_view sql);
 }  // namespace
 
 std::unique_ptr<RowCursor> SqliteDatabase::scan(const std::string& sql,
@@ -347,6 +358,17 @@ std::unique_ptr<RowCursor> SqliteDatabase::scan(const std::string& sql,
   }
 
   auto cursor = std::make_unique<ScanCursor>(handle_.get(), raw_stmt, std::move(columns));
+  // Recording the change count when the statement finishes keeps `changes()`
+  // correct for callers that stream instead of using `execute()`.
+  // `sqlite3_changes` only describes INSERT/UPDATE/DELETE/REPLACE; for anything
+  // else it still holds the previous statement's count, which would be reported
+  // as if this statement had modified rows. Everything else records zero.
+  cursor->on_finish_ = [this, sql] {
+    const std::string keyword = leading_keyword(sql);
+    const bool modifies = keyword == "INSERT" || keyword == "UPDATE" ||
+                          keyword == "DELETE" || keyword == "REPLACE";
+    set_changes(modifies ? sqlite3_changes(handle_.get()) : 0);
+  };
   cursor->sql_ = sql;
   return cursor;
 }
@@ -374,14 +396,8 @@ ResultSet SqliteDatabase::execute(const std::string& sql,
   std::vector<std::vector<SqlValue>> rows;
   std::vector<SqlValue> row;
   while (cursor->next(row)) rows.push_back(row);
-
-  // `sqlite3_changes` only describes INSERT/UPDATE/DELETE/REPLACE; for anything
-  // else it still holds the previous statement's count, which would be reported
-  // as if this statement had modified rows. Everything else reports zero.
-  const std::string keyword = leading_keyword(sql);
-  const bool modifies = keyword == "INSERT" || keyword == "UPDATE" || keyword == "DELETE" ||
-                        keyword == "REPLACE";
-  set_changes(modifies ? sqlite3_changes(handle_.get()) : 0);
+  // The cursor records the change count as it finishes; execute() only collects
+  // the rows, so both paths report the same number.
   return ResultSet{std::move(columns), std::move(rows)};
 }
 

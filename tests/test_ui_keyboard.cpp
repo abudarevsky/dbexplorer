@@ -181,3 +181,133 @@ TEST_CASE("F7 exports the focused source", "[ui][keyboard][export]") {
   REQUIRE(std::filesystem::exists(target));
   std::filesystem::remove(target);
 }
+
+namespace {
+// A table wide enough to need horizontal scrolling, with values that are wide in
+// cells: CJK, an emoji and a combining sequence.
+void fill_wide_table(dbexplorer_test::TempDatabase& fixture) {
+  fixture.execute("CREATE TABLE wide ("
+                  " id INTEGER PRIMARY KEY,"
+                  " a TEXT, b TEXT, c TEXT, d TEXT, e TEXT,"
+                  " f TEXT, g TEXT, h TEXT, i TEXT, j TEXT)");
+  fixture.execute("INSERT INTO wide (a, b, c, d, e, f, g, h, i, j) VALUES"
+                  " ('\u6570\u636e\u5e93\u30c6\u30b9\u30c8', 'x', 'y', 'z', '1', '2', '3', '4', '5',"
+                  "  '\U0001F600\U0001F600')");
+}
+
+// Runs a query in the editor and returns the snapshot of the result pane.
+App::UiSnapshot query_at(App& app, int width, int height, const std::string& sql) {
+  app.set_terminal_size(width, height);
+  if (app.snapshot().view != View::Editor) app.press(Event::F2);
+  run_sql(app, sql);
+  return app.snapshot();
+}
+}  // namespace
+
+TEST_CASE("A wide table scrolls sideways instead of overflowing", "[ui][layout]") {
+  dbexplorer_test::TempDatabase fixture{"ui_layout_wide"};
+  fill_wide_table(fixture);
+
+  // One app per size: the SQL buffer would otherwise accumulate text.
+  App small_app{fixture.path()};
+  App medium_app{fixture.path()};
+  App large_app{fixture.path()};
+  const auto small = query_at(small_app, 40, 10, "SELECT * FROM wide");
+  const auto medium = query_at(medium_app, 80, 24, "SELECT * FROM wide");
+  const auto large = query_at(large_app, 160, 50, "SELECT * FROM wide");
+  REQUIRE(small.query_columns.size() == 11);
+  REQUIRE(small.query_visible_columns > 0);
+  REQUIRE(small.query_visible_columns < medium.query_visible_columns);
+  // From 80 cells on the table fits completely, so nothing is hidden.
+  REQUIRE(medium.query_visible_columns == large.query_visible_columns);
+  REQUIRE(large.query_visible_columns == 11);
+}
+
+TEST_CASE("The selected cell stays visible while moving sideways", "[ui][layout]") {
+  dbexplorer_test::TempDatabase fixture{"ui_layout_move"};
+  fill_wide_table(fixture);
+  App app{fixture.path()};
+  app.set_terminal_size(40, 10);
+  app.press(Event::F2);
+  run_sql(app, "SELECT * FROM wide ORDER BY id");
+  // F6 moves the keyboard from the editor to the results pane.
+  app.press(Event::F6);
+  REQUIRE(app.snapshot().query_pane_focused);
+  REQUIRE(app.snapshot().query_selected_column == 0);
+
+  // Walk all the way right: the selection is never left behind the window.
+  for (int step = 0; step < 20; ++step) {
+    app.press(Event::ArrowRight);
+    const auto state = app.snapshot();
+    REQUIRE(state.query_selected_column <= state.query_first_visible_column +
+                                            static_cast<int>(state.query_visible_columns));
+    REQUIRE(state.query_selected_column >= state.query_first_visible_column);
+  }
+  REQUIRE(app.snapshot().query_selected_column == 10);
+
+  // And back to the first column.
+  for (int step = 0; step < 20; ++step) app.press(Event::ArrowLeft);
+  REQUIRE(app.snapshot().query_selected_column == 0);
+  REQUIRE(app.snapshot().query_first_visible_column == 0);
+}
+
+TEST_CASE("A very small terminal still shows one column and a selection",
+          "[ui][layout]") {
+  dbexplorer_test::TempDatabase fixture{"ui_layout_tiny"};
+  fill_wide_table(fixture);
+  App app{fixture.path()};
+  const auto state = query_at(app, 20, 8, "SELECT * FROM wide");
+  REQUIRE(state.query_visible_columns >= 1);
+  REQUIRE(state.query_first_visible_column == 0);
+  // Selection still moves, so nothing becomes unreachable.
+  app.press(Event::F6);
+  app.press(Event::ArrowRight);
+  REQUIRE(app.snapshot().query_selected_column == 1);
+}
+
+TEST_CASE("Rows scroll inside a short terminal without losing the selection",
+          "[ui][layout]") {
+  dbexplorer_test::TempDatabase fixture{"ui_layout_rows"};
+  fixture.execute("CREATE TABLE many (id INTEGER PRIMARY KEY, v TEXT)");
+  fixture.execute("WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM c WHERE i < 200)"
+                  " INSERT INTO many (v) SELECT 'v' || i FROM c");
+  App app{fixture.path()};
+  app.set_terminal_size(80, 10);
+  app.press(Event::F2);
+  run_sql(app, "SELECT * FROM many ORDER BY id");
+  REQUIRE(app.snapshot().query_rows == 200);
+  app.press(Event::F6);
+
+  // Move down past a screenful; the selection follows and stays inside the page.
+  for (int i = 0; i < 40; ++i) app.press(Event::ArrowDown);
+  const auto state = app.snapshot();
+  REQUIRE(state.query_selected_row == 40);
+  REQUIRE(state.query_rows == 200);
+}
+
+TEST_CASE("The help overlay scrolls on a small terminal", "[ui][layout]") {
+  dbexplorer_test::TempDatabase fixture{"ui_layout_help"};
+  App app{fixture.path()};
+  app.set_terminal_size(40, 10);
+  app.press(Event::F1);
+  REQUIRE(app.snapshot().help_open);
+  REQUIRE(app.snapshot().help_scroll == 0);
+
+  // The shortcut list is longer than the screen, so the arrow keys scroll it
+  // instead of closing the overlay.
+  app.press(Event::ArrowDown);
+  app.press(Event::ArrowDown);
+  REQUIRE(app.snapshot().help_scroll == 2);
+  REQUIRE(app.snapshot().help_open);
+  app.press(Event::PageDown);
+  REQUIRE(app.snapshot().help_scroll > 2);
+  app.press(Event::Home);
+  REQUIRE(app.snapshot().help_scroll == 0);
+
+  // Any other key still closes it, and reopening starts at the top.
+  app.press(Event::Character('x'));
+  REQUIRE_FALSE(app.snapshot().help_open);
+  app.press(Event::F1);
+  REQUIRE(app.snapshot().help_open);
+  REQUIRE(app.snapshot().help_scroll == 0);
+}

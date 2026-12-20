@@ -614,63 +614,7 @@ TEST_CASE("Export status helpers agree with the outcome", "[export][fidelity]") 
   REQUIRE_FALSE(refused.warnings.empty());
 }
 
-namespace {
 
-// A counting pass-through connection: it records every statement the export runs
-// so a test can prove the exporter does not repeat queries per chunk.
-class CountingDatabase final : public dbexplorer::database::Database {
- public:
-  explicit CountingDatabase(dbexplorer::database::Database& inner) : inner_(inner) {
-    set_open(true);
-    set_path(inner.path());
-  }
-
-  void open(const std::filesystem::path& path, bool read_only = false) override {
-    inner_.open(path, read_only);
-    set_open(true);
-    set_path(inner_.path());
-  }
-  void close() override { inner_.close(); }
-
-  dbexplorer::database::ResultSet execute(const std::string& sql,
-                                          const std::vector<dbexplorer::database::SqlValue>& params)
-      override {
-    record(sql);
-    return inner_.execute(sql, params);
-  }
-
-  std::unique_ptr<dbexplorer::database::RowCursor> scan(
-      const std::string& sql,
-      const std::vector<dbexplorer::database::SqlValue>& params = {}) override {
-    record(sql);
-    return inner_.scan(sql, params);
-  }
-
-  [[nodiscard]] bool in_transaction() const noexcept override { return inner_.in_transaction(); }
-
-  [[nodiscard]] std::unique_ptr<dbexplorer::database::ScriptScanner> open_script(
-      std::string sql) const override {
-    statements_.push_back(sql);
-    return inner_.open_script(std::move(sql));
-  }
-
-  [[nodiscard]] int count_matching(const std::string& needle) const {
-    int hits = 0;
-    for (const auto& sql : statements_) {
-      if (sql.find(needle) != std::string::npos) ++hits;
-    }
-    return hits;
-  }
-  [[nodiscard]] const std::vector<std::string>& statements() const noexcept { return statements_; }
-
- private:
-  void record(const std::string& sql) { statements_.push_back(sql); }
-
-  dbexplorer::database::Database& inner_;
-  mutable std::vector<std::string> statements_;
-};
-
-}  // namespace
 
 TEST_CASE("A whole table export scans once with no count or schema lookup", "[export][cursor]") {
   dbexplorer_test::TempDatabase fixture{"export_cursor"};
@@ -682,7 +626,7 @@ TEST_CASE("A whole table export scans once with no count or schema lookup", "[ex
                    "INSERT INTO many (v) SELECT 'row ' || i FROM c");
   database.execute("COMMIT");
 
-  CountingDatabase counting{database};
+  dbexplorer_test::CountingDatabase counting{database};
   dbexplorer::services::ExportService service{counting};
   const auto path = temp_file("dbexplorer_export_cursor.csv");
   std::filesystem::remove(path);
@@ -730,4 +674,49 @@ TEST_CASE("A read transaction keeps a snapshot while another connection commits"
   // After the snapshot ends the new row is visible to everyone.
   REQUIRE(database.execute("SELECT COUNT(*) FROM snap").row(0)[0].as_integer().value_or(0) == 3);
   writer->close();
+}
+
+TEST_CASE("A cancelled import commits nothing", "[export][cancel]") {
+  dbexplorer_test::TempDatabase fixture{"export_cancel_import"};
+  fixture.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, name TEXT)");
+  const auto path = fixture.path().parent_path() / "cancel_import.csv";
+  {
+    std::ofstream file{path};
+    for (int i = 0; i < 500; ++i) file << "id,name" << "\n" << i << ",name" << i << "\n";
+  }
+
+  dbexplorer::services::ExportService service{fixture.get()};
+  auto token = dbexplorer::services::make_cancellation_token();
+  dbexplorer::services::CsvImportOptions options;
+  options.cancellation = token;
+  // Cancel partway through: the token is set by a "thread" that only gets to run
+  // between records, which is exactly how the loop sees it.
+  // Simplest reliable trigger: request cancellation before the loop reaches the
+  // end by using a token that is already set.
+  token->request();
+  const auto result = service.csv_to_table("t", path.string(), options);
+  REQUIRE(result.cancelled);
+  REQUIRE(result.failed());
+  REQUIRE(fixture.get().execute("SELECT COUNT(*) FROM t").row(0)[0].as_integer().value_or(-1) == 0);
+  std::filesystem::remove(path);
+}
+
+TEST_CASE("A cancelled export says the file is incomplete", "[export][cancel]") {
+  dbexplorer_test::TempDatabase fixture{"export_cancel_export"};
+  fixture.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, name TEXT)");
+  fixture.execute("WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM c WHERE i < 200)"
+                  " INSERT INTO t (name) SELECT 'n' || i FROM c");
+  const auto path = fixture.path().parent_path() / "cancel_export.csv";
+
+  dbexplorer::services::ExportService service{fixture.get()};
+  auto token = dbexplorer::services::make_cancellation_token();
+  dbexplorer::services::ExportOptions options;
+  options.cancellation = token;
+  options.overwrite_existing = true;
+  // The token is checked before the first row, so the export stops immediately.
+  token->request();
+  const auto result = service.table_to_csv("t", path.string(), 0, options);
+  REQUIRE(result.cancelled);
+  REQUIRE(result.rows == 0);
+  std::filesystem::remove(path);
 }

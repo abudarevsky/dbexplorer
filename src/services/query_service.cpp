@@ -8,6 +8,29 @@
 
 namespace dbexplorer::services {
 
+namespace {
+
+// Rough size of one row in memory: the payload plus the vector overhead. Only
+// used to bound retention, so an estimate is enough.
+std::size_t estimate_row_bytes(const std::vector<database::SqlValue>& row) {
+  std::size_t bytes = row.size() * sizeof(database::SqlValue);
+  for (const auto& value : row) {
+    switch (value.type()) {
+      case database::SqlType::Text:
+        bytes += value.as_text().value_or(std::string{}).size();
+        break;
+      case database::SqlType::Blob:
+        bytes += value.as_blob().size();
+        break;
+      default:
+        break;
+    }
+  }
+  return bytes;
+}
+
+}  // namespace
+
 QueryOutcome QueryService::run(std::string_view sql, ScriptPolicy policy) const {
   QueryOutcome outcome;
   const auto start = std::chrono::steady_clock::now();
@@ -29,18 +52,52 @@ QueryOutcome QueryService::run(std::string_view sql, ScriptPolicy policy) const 
     StatementOutcome& slot = outcome.statements.back();
     ++outcome.attempted;
     try {
-      const auto result = database_.execute(slot.sql);
-      ++outcome.succeeded;
-      if (result.column_count() > 0) {
-        // Keep the result of the last statement that returned rows.
-        outcome.result.columns = result.columns();
-        outcome.result.rows = result.rows();
-        outcome.result.total_rows = static_cast<long long>(result.row_count());
-        outcome.result.page = 0;
-        outcome.result.page_size = static_cast<long long>(result.row_count());
-        slot.returned_rows = true;
-        slot.rows = static_cast<long long>(result.row_count());
+      // Streamed rather than materialised: a result set larger than the budget
+      // must not be built in memory just to be thrown away.
+      auto cursor = database_.scan(slot.sql);
+      outcome.result.columns = cursor->columns();
+      outcome.result.rows.clear();
+      outcome.result.page = 0;
+
+      std::vector<database::SqlValue> row;
+      std::size_t bytes = 0;
+      bool hit_limit = false;
+      long long kept = 0;
+      while (cursor->next(row)) {
+        if (limits_.max_rows != 0 && static_cast<std::size_t>(kept) >= limits_.max_rows) {
+          hit_limit = true;
+          outcome.truncation_reason = "rows";
+          break;
+        }
+        const std::size_t row_bytes = estimate_row_bytes(row);
+        if (limits_.max_bytes != 0 && bytes + row_bytes > limits_.max_bytes) {
+          hit_limit = true;
+          outcome.truncation_reason = "bytes";
+          break;
+        }
+        bytes += row_bytes;
+        outcome.result.rows.push_back(row);
+        ++kept;
       }
+      // The cursor is abandoned mid-scan on purpose: SQLite resets the statement
+      // when the cursor is destroyed, so nothing is left half-open.
+      outcome.result.page_size = kept;
+      outcome.result.total_rows = kept;
+      outcome.result.rows.shrink_to_fit();
+      ++outcome.succeeded;
+      slot.returned_rows = !outcome.result.columns.empty();
+      slot.rows = kept;
+      if (hit_limit) {
+        // Count what was left behind so the message can be specific.
+        long long dropped = 0;
+        while (cursor->next(row)) {
+          ++dropped;
+          if (dropped >= 1000000) break;  // enough for a message, bounded work
+        }
+        outcome.rows_dropped = dropped;
+        outcome.truncated = true;
+      }
+
       // Only INSERT/UPDATE/DELETE/REPLACE update the backend's change counter;
       // the backend reports 0 for everything else.
       slot.changes = database_.changes();

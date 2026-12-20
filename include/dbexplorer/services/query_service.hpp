@@ -10,6 +10,19 @@
 
 namespace dbexplorer::services {
 
+// How much of a result set one query may keep in memory.
+//
+// An arbitrary SELECT can produce more rows than the UI can show or the process
+// should hold. Running the statement is never limited - a DML statement must
+// still affect every row - but the rows handed back to the caller are, and any
+// cut is reported instead of happening silently.
+struct QueryLimits {
+  std::size_t max_rows = 20000;
+  std::size_t max_bytes = 32ULL * 1024 * 1024;
+  // Zero means "no limit".
+  static constexpr QueryLimits unlimited() { return QueryLimits{0, 0}; }
+};
+
 // What happens when a statement in a script fails.
 //
 // Stopping at the first error is the safe default: a script that stops halfway
@@ -53,6 +66,12 @@ struct QueryOutcome {
   std::vector<std::string> errors;
   // Text the parser could not turn into a statement (an incomplete script).
   std::string incomplete;
+  // True when a result set was cut short by `QueryLimits`.
+  bool truncated = false;
+  // Rows that were dropped because of the budget.
+  long long rows_dropped = 0;
+  // Which budget stopped the result set ("rows" or "bytes").
+  std::string truncation_reason;
 
   [[nodiscard]] bool failed() const { return !errors.empty(); }
   // Number of statements the parser recognised.
@@ -64,13 +83,15 @@ struct QueryOutcome {
 // without exceptions crossing the UI boundary.
 class QueryService {
  public:
-  explicit QueryService(database::Database& database) : database_(database) {}
+  explicit QueryService(database::Database& database, QueryLimits limits = {})
+      : database_(database), limits_(limits) {}
 
   [[nodiscard]] QueryOutcome run(std::string_view sql,
                                  ScriptPolicy policy = ScriptPolicy::StopOnError) const;
 
  private:
   database::Database& database_;
+  QueryLimits limits_;
 };
 
 }  // namespace dbexplorer::services

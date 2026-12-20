@@ -1,6 +1,7 @@
 #include "dbexplorer/services/table_data_service.hpp"
 
 #include <algorithm>
+#include <limits>
 #include <sstream>
 #include <utility>
 
@@ -32,12 +33,16 @@ std::string build_filter_clause(const std::vector<database::ColumnMeta>& columns
 
 }  // namespace
 
-PageResult TableDataService::fetch_page(const PageRequest& request) const {
+PageResult TableDataService::fetch_rows(const PageRequest& request) const {
   if (request.table.empty()) {
     throw database::DatabaseError("No table selected");
   }
 
-  const auto schema = SchemaService{database_}.describe_table(request.table);
+  // Column metadata comes from the cache when the caller has one, so paging
+  // through a large table does not re-read sqlite_master for every page.
+  const models::TableSchema schema =
+      cache_ != nullptr ? cache_->describe(request.table)
+                        : SchemaService{database_}.describe_table(request.table);
   std::vector<database::ColumnMeta> columns;
   columns.reserve(schema.columns.size());
   for (const auto& column : schema.columns) {
@@ -57,16 +62,32 @@ PageResult TableDataService::fetch_page(const PageRequest& request) const {
                                    return meta.name == *request.sort_column;
                                  });
     if (it != columns.end()) {
-      sql += " ORDER BY " + SchemaService::quote_identifier(it->name) + " " +
-             (request.sort_direction == SortDirection::Descending ? "DESC" : "ASC");
+      const std::string direction =
+          request.sort_direction == SortDirection::Descending ? "DESC" : "ASC";
+      sql += " ORDER BY " + SchemaService::quote_identifier(it->name) + " " + direction;
+      // A page boundary is only meaningful if the order is total: equal sort
+      // values must have a stable tie-breaker or rows can repeat or vanish
+      // between pages. rowid is that tie-breaker for ordinary tables.
+      if (!schema.without_rowid) sql += ", rowid " + direction;
     }
   }
 
   const long long page_size = std::max<long long>(1, request.page_size);
   const long long page = std::max<long long>(0, request.page);
+  // LIMIT/OFFSET are 64 bit in SQLite but the product can still overflow, and a
+  // huge offset would make the query scan forever; both are refused with a
+  // message instead of a wrong or unusable page.
+  if (page_size > kMaxPageSize) {
+    throw database::DatabaseError("Page size is too large");
+  }
+  if (page != 0 && page > std::numeric_limits<long long>::max() / page_size) {
+    throw database::DatabaseError("Page number is out of range");
+  }
+  const long long offset = page * page_size;
+
   sql += " LIMIT ? OFFSET ?";
   params.push_back(database::SqlValue{page_size});
-  params.push_back(database::SqlValue{page * page_size});
+  params.push_back(database::SqlValue{offset});
 
   const auto result = database_.execute(sql, params);
   PageResult page_result;
@@ -74,7 +95,14 @@ PageResult TableDataService::fetch_page(const PageRequest& request) const {
   page_result.rows = std::move(result.rows());
   page_result.page = page;
   page_result.page_size = page_size;
-  page_result.total_rows = count_rows(request.table, request.filter);
+  return page_result;
+}
+
+PageResult TableDataService::fetch_page(const PageRequest& request) const {
+  PageResult page_result = fetch_rows(request);
+  page_result.total_rows = request.known_total_rows.has_value()
+                               ? *request.known_total_rows
+                               : count_rows(request.table, request.filter);
   return page_result;
 }
 

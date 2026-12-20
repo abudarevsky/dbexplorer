@@ -79,7 +79,9 @@ class Database {
 
   bool is_open_ = false;
   std::filesystem::path path_;
-  long long changes_ = 0;
+  // Bookkeeping: it changes while statements run, including through a const
+  // `scan()`, so it is mutable.
+  mutable long long changes_ = 0;
 };
 
 // Factory for the SQLite backend; returns a concrete `Database`.

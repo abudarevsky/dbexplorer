@@ -11,11 +11,13 @@
 
 #include "dbexplorer/database/database.hpp"
 #include "dbexplorer/models/schema.hpp"
+#include "dbexplorer/ui/table_layout.hpp"
 #include "dbexplorer/services/data_editor.hpp"
 #include "dbexplorer/services/database_service.hpp"
 #include "dbexplorer/services/export_service.hpp"
 #include "dbexplorer/services/query_history.hpp"
 #include "dbexplorer/services/query_service.hpp"
+#include "dbexplorer/services/schema_cache.hpp"
 #include "dbexplorer/services/schema_service.hpp"
 #include "dbexplorer/services/sql_statements.hpp"
 #include "dbexplorer/services/table_data_service.hpp"
@@ -59,6 +61,8 @@ class App {
   // key press goes through exactly the same dispatch, so tests exercise the real
   // routing, overlays included.
   void press(const ftxui::Event& event) { dispatch_event(event); }
+  // Test seam: the screen loop learns the size from the terminal, tests set it.
+  void set_terminal_size(int width, int height);
 
   // Read-only snapshot for assertions. Copying the state out is deliberate: the
   // internals stay private.
@@ -78,6 +82,13 @@ class App {
     std::size_t query_rows = 0;
     long long query_changes = 0;
     std::vector<std::string> query_errors;
+    std::string query_truncation_notice;
+    // Help overlay state, so a test can check that it scrolls on a small screen.
+    bool help_open = false;
+    int help_scroll = 0;
+    // Column window the results pane would draw, in terminal cells.
+    int query_first_visible_column = 0;
+    int query_visible_columns = 0;
     // Object list as the browser shows it, to check DDL refreshes it.
     std::vector<std::string> object_names;
   };
@@ -94,6 +105,8 @@ class App {
   void move_object_selection(int delta);
   void move_row_selection(int delta);
   void move_column_selection(int delta);
+  // Number of columns that fit the terminal right now (sideways paging step).
+  [[nodiscard]] int visible_column_count(const services::PageResult& data) const;
   void scroll_columns(int delta);
   void change_page(int delta);
   void goto_first_or_last_page(bool last);
@@ -145,8 +158,9 @@ class App {
   // --- rendering ---------------------------------------------------------
   [[nodiscard]] ftxui::Element render_sidebar() const;
   [[nodiscard]] ftxui::Element render_browser() const;
-  // Not const: it caches the line count so scrolling can clamp correctly.
-  ftxui::Element render_schema();
+  // Const: everything it draws comes from the schema cache, so a repaint costs no
+  // queries. The scroll clamp updates mutable state only.
+  [[nodiscard]] ftxui::Element render_schema() const;
   [[nodiscard]] ftxui::Element render_editor() const;
   [[nodiscard]] ftxui::Element render_history_overlay() const;
   // Per-statement report for scripts: which statements ran, which changed rows
@@ -171,13 +185,18 @@ class App {
   [[nodiscard]] ftxui::Element render_grid_header(
       const services::PageResult& data, const std::vector<std::size_t>& widths,
       const std::optional<std::string>& sort_column,
-      services::SortDirection sort_direction, int selected_column, int column_offset) const;
+      services::SortDirection sort_direction, int selected_column, int first_column,
+      int last_column) const;
   [[nodiscard]] ftxui::Element render_grid_row(
       const services::PageResult& data, const std::vector<std::size_t>& widths,
       std::size_t row_index, long long first_row_number, int selected_row,
-      int selected_column, bool highlight_column, int column_offset) const;
+      int selected_column, bool highlight_column, int first_column, int last_column) const;
   [[nodiscard]] std::vector<std::size_t> compute_column_widths(
       const services::PageResult& data) const;
+  [[nodiscard]] std::size_t grid_available_cells() const;
+  // Which columns fit, and how wide each one is, in terminal cells.
+  [[nodiscard]] table_layout::ColumnPlan grid_plan(const services::PageResult& data,
+                                                   int selected_column, int column_offset) const;
 
   // --- keyboard ----------------------------------------------------------
   // Handles one key and then decides whether the run may end. Split so that
@@ -197,6 +216,9 @@ class App {
 
   std::unique_ptr<database::Database> database_;
   std::unique_ptr<services::SchemaService> schema_service_;
+  // Memoised metadata: rendering must never query, and navigating a table must
+  // not re-measure it every time.
+  std::unique_ptr<services::SchemaCache> schema_cache_;
   std::unique_ptr<services::TableDataService> table_data_;
   std::unique_ptr<services::DataEditor> editor_;
   std::unique_ptr<services::ExportService> export_service_;
@@ -255,6 +277,9 @@ class App {
   std::vector<std::string> query_errors_;
   // Per-statement report of the last script, so the UI can say what ran.
   std::vector<services::StatementOutcome> query_statements_;
+  // Empty unless a result set was cut short by the retention budget; shown next
+  // to the results so a truncated view is never mistaken for the whole answer.
+  std::string query_truncation_notice_;
   std::size_t query_attempted_ = 0;
   // Continuing past the first error is an explicit, visible choice.
   bool query_continue_on_error_ = false;
@@ -276,11 +301,17 @@ class App {
   services::DatabaseStatistics database_stats_;
   bool database_info_loaded_ = false;
   std::string inspector_text_;
+  // Scroll positions of the two text overlays; render is const, so they are
+  // mutable the same way the schema pane's is.
+  mutable int help_scroll_ = 0;
+  mutable int inspector_scroll_ = 0;
 
   models::TableSchema table_schema_;
   bool schema_loaded_ = false;
-  int schema_scroll_ = 0;
-  int schema_line_count_ = 0;
+  // Updated while rendering so the scroll position can be clamped to the
+  // content; rendering itself performs no queries.
+  mutable int schema_scroll_ = 0;
+  mutable int schema_line_count_ = 0;
 
   // Editing / prompt state.
   std::optional<services::RowIdentity> row_identity_;
