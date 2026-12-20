@@ -33,6 +33,7 @@ add_library(dbexplorer_core STATIC
   src/database/database_error.cpp
   src/database/result_set.cpp
   src/database/row_cursor.cpp
+  src/database/script_scanner.cpp
   src/database/sql_value.cpp
   src/database/sqlite_database.cpp
   src/database/transaction.cpp
@@ -54,15 +55,20 @@ target_link_libraries(dbexplorer_core PUBLIC SQLite::SQLite3 nlohmann_json::nloh
 target_compile_features(dbexplorer_core PUBLIC cxx_std_20)
 
 # --- Application ------------------------------------------------------------
-add_executable(dbexplorer
-  src/main.cpp
+# The UI is a library of its own so the keyboard routing can be tested without a
+# terminal: the tests drive the same dispatch the screen loop uses.
+add_library(dbexplorer_ui
   src/ui/app.cpp
 )
-target_link_libraries(dbexplorer PRIVATE
+target_link_libraries(dbexplorer_ui PUBLIC
   dbexplorer_core
   ftxui::ftxui
   nlohmann_json::nlohmann_json
 )
+target_compile_features(dbexplorer_ui PUBLIC cxx_std_20)
+
+add_executable(dbexplorer src/main.cpp)
+target_link_libraries(dbexplorer PRIVATE dbexplorer_ui)
 
 # --- Tests ------------------------------------------------------------------
 enable_testing()
@@ -76,7 +82,8 @@ add_executable(dbexplorer_tests
   tests/test_export_service.cpp
   tests/test_query_service.cpp
   tests/test_schema_service.cpp
-  tests/test_sql_statements.cpp
+  tests/test_script_scanner.cpp
+  tests/test_ui_keyboard.cpp
   tests/test_table_data_service.cpp
   tests/test_transaction.cpp
   tests/test_sqlite_boundary.cpp
@@ -86,6 +93,6 @@ add_executable(dbexplorer_tests
   ${CATCH2_AMALGAMATED_DIR}/catch_amalgamated.cpp
 )
 target_include_directories(dbexplorer_tests PRIVATE ${CATCH2_AMALGAMATED_DIR})
-target_link_libraries(dbexplorer_tests PRIVATE dbexplorer_core)
+target_link_libraries(dbexplorer_tests PRIVATE dbexplorer_core dbexplorer_ui)
 
 add_test(NAME unit COMMAND dbexplorer_tests)

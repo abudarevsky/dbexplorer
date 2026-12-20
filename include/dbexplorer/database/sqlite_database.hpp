@@ -30,6 +30,8 @@ class SqliteDatabase final : public Database {
   [[nodiscard]] std::unique_ptr<RowCursor> scan(
       const std::string& sql, const std::vector<SqlValue>& params = {}) override;
 
+  [[nodiscard]] std::unique_ptr<ScriptScanner> open_script(std::string sql) const override;
+
   [[nodiscard]] bool in_transaction() const noexcept override;
 
  private:

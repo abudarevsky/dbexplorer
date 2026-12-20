@@ -283,26 +283,127 @@ bool App::grid_transaction_blocks(const char* operation) {
   return true;
 }
 
+void App::explain_first_statement() {
+  if (database_ == nullptr || !database_->is_open()) {
+    set_status("No database connection");
+    return;
+  }
+  std::unique_ptr<database::ScriptScanner> scanner;
+  std::string statement;
+  try {
+    // The backend parser, not a hand-rolled scan: a quoted semicolon or a
+    // trigger body must not be mistaken for the end of the first statement.
+    scanner = database_->open_script(sql_buffer_.text());
+    if (!scanner->next(statement)) {
+      set_status(scanner->error().empty() ? "Nothing to explain" : "Explain failed: " +
+                                                             explain(scanner->error()));
+      return;
+    }
+    const auto result = database_->execute("EXPLAIN QUERY PLAN " + statement);
+    services::PageResult page;
+    page.columns = result.columns();
+    page.rows = result.rows();
+    page.total_rows = static_cast<long long>(result.row_count());
+    page.page = 0;
+    page.page_size = page.total_rows;
+    apply_query_result(page, "Query plan");
+  } catch (const database::DatabaseError& error) {
+    set_status("Explain failed: " + explain(error.what()));
+  }
+}
+
 void App::execute_query() {
   if (grid_transaction_blocks("Running SQL")) return;
-  const auto outcome = query_service_->run(sql_buffer_.text());
-  query_statement_count_ = outcome.statement_count;
+  const auto policy = query_continue_on_error_ ? services::ScriptPolicy::ContinueOnError
+                                               : services::ScriptPolicy::StopOnError;
+  const auto outcome = query_service_->run(sql_buffer_.text(), policy);
+  query_statements_ = outcome.statements;
+  query_attempted_ = outcome.attempted;
+  query_statement_count_ = outcome.statements.size();
   query_changes_ = outcome.changes;
   query_elapsed_ms_ = outcome.elapsed_milliseconds;
   query_errors_ = outcome.errors;
-  query_result_ = outcome.result;
   query_executed_ = true;
+  apply_query_result(outcome.result, "");
 
   if (outcome.failed()) {
     set_status("Query failed: " + explain(query_errors_.front()));
+    // A script that created or dropped objects leaves the object list stale, so
+    // it is refreshed whenever part of the script did run.
+    if (outcome.succeeded > 0) refresh_objects_after_script();
     return;
   }
   history_->append(sql_buffer_.text());
-  set_status(query_result_.total_rows > 0
-                 ? std::to_string(query_result_.total_rows) + " rows in " +
-                       format_milliseconds(outcome.elapsed_milliseconds) + " ms"
-                 : std::to_string(query_changes_) + " rows changed in " +
-                       format_milliseconds(outcome.elapsed_milliseconds) + " ms");
+  if (outcome.succeeded > 0) refresh_objects_after_script();
+
+  std::string summary = std::to_string(query_changes_) + " rows changed";
+  if (query_result_.total_rows > 0) {
+    summary = std::to_string(query_result_.total_rows) + " rows returned";
+  }
+  summary += " in " + format_milliseconds(outcome.elapsed_milliseconds) + " ms";
+  if (outcome.statements.size() > 1) {
+    summary += "  (" + std::to_string(outcome.succeeded) + "/" +
+               std::to_string(outcome.statements.size()) + " statements)";
+  }
+  set_status(summary);
+}
+
+App::UiSnapshot App::snapshot() const {
+  UiSnapshot state;
+  state.view = view_;
+  state.overlay = overlay_;
+  state.status = status_message_;
+  state.sql_text = sql_buffer_.text();
+  state.prompt_text = prompt_buffer_.text();
+  state.query_executed = query_executed_;
+  state.query_pane_focused = query_pane_focused_;
+  state.query_selected_row = query_selected_row_;
+  state.query_selected_column = query_selected_column_;
+  state.query_column_offset = query_column_offset_;
+  for (const auto& column : query_result_.columns) state.query_columns.push_back(column.name);
+  state.query_rows = query_result_.rows.size();
+  state.query_changes = query_changes_;
+  state.query_errors = query_errors_;
+  for (const auto& object : objects_) state.object_names.push_back(object.name);
+  return state;
+}
+
+void App::apply_query_result(const services::PageResult& result, const std::string& status) {
+  query_result_ = result;
+  // A new result set always starts a fresh selection: keeping a row index from
+  // the previous query would point at a different (or missing) row.
+  query_selected_row_ = 0;
+  query_selected_column_ = 0;
+  query_column_offset_ = 0;
+  if (!status.empty()) set_status(status);
+}
+
+// The page F7 exports. The SQL view exports what the user is looking at, not
+// silently the table page from another view.
+const services::PageResult& App::export_source() const {
+  if (view_ == View::Editor && export_source_is_query_) return query_result_;
+  return page_;
+}
+
+// Relists objects after a script that ran at least one statement: DDL changes
+// the object list, and a stale list is worse than an extra query.
+void App::refresh_objects_after_script() {
+  try {
+    objects_ = schema_service_->list_all_objects();
+  } catch (const database::DatabaseError&) {
+    // Leaving the previous list in place is harmless; the next navigation
+    // refreshes it anyway.
+    return;
+  }
+  if (has_selection()) {
+    const std::string name = current_table();
+    for (std::size_t i = 0; i < objects_.size(); ++i) {
+      if (objects_[i].name == name) {
+        selected_object_ = static_cast<int>(i);
+        break;
+      }
+    }
+  }
 }
 
 // --- navigation ------------------------------------------------------------
@@ -650,12 +751,15 @@ void App::open_export_menu() {
 }
 
 void App::run_export(int selection) {
-  if (!has_selection()) {
+  // The SQL view can export the query result even when no table is selected,
+  // including on a database that has none.
+  const bool from_query = view_ == View::Editor && export_source_is_query_;
+  if (!from_query && !has_selection()) {
     overlay_ = Overlay::None;
     set_status("No table selected");
     return;
   }
-  const auto table = current_table();
+  const std::string table = from_query ? std::string{"query_result"} : current_table();
   std::string suggested = std::filesystem::current_path().string() + "/" + table;
   if (selection == 0) {
     suggested += "_page.csv";
@@ -706,11 +810,19 @@ void App::import_csv(const std::filesystem::path& source) {
 void App::run_export_to(const std::filesystem::path& target, int selection,
                         const services::ExportOptions& options) {
   services::TransferResult result;
-  const auto page = page_;
+  const auto page = export_source();
   try {
-    if (selection == 0) result = export_service_->write_csv(page, target, options);
-    else if (selection == 1) result = export_service_->write_json(page, target, options);
-    else result = export_service_->table_to_csv(current_table(), target, 0, options);
+    if (selection == 0) {
+      result = export_service_->write_csv(page, target, options);
+    } else if (selection == 1) {
+      result = export_service_->write_json(page, target, options);
+    } else if (view_ == View::Editor && export_source_is_query_) {
+      // A query result has no table to stream from; the page in hand is all
+      // there is, and it is what the user saw.
+      result = export_service_->write_csv(page, target, options);
+    } else {
+      result = export_service_->table_to_csv(current_table(), target, 0, options);
+    }
   } catch (const database::DatabaseError& error) {
     set_status(std::string{"Export failed: "} + explain(error.what()));
     return;
@@ -904,13 +1016,16 @@ ftxui::Element App::render_sidebar() const {
 ftxui::Element App::render_grid_header(
     const services::PageResult& data, const std::vector<std::size_t>& widths,
     const std::optional<std::string>& sort_column,
-    services::SortDirection sort_direction) const {
+    services::SortDirection sort_direction, int selected_column, int column_offset) const {
   Elements cells;
   cells.push_back(ftxui::text(fit_text("#", kRowNumberWidth, true) + " ") | ftxui::bold |
                   ftxui::color(ftxui::Color::White));
 
-  for (std::size_t column = 0; column < data.columns.size(); ++column) {
-    const bool active = static_cast<int>(column) == selected_column_;
+  // Same start as render_grid_row: a header that ignored the offset would
+  // label the wrong column as soon as the grid is scrolled sideways.
+  for (std::size_t column = static_cast<std::size_t>(std::max(0, column_offset));
+       column < data.columns.size(); ++column) {
+    const bool active = static_cast<int>(column) == selected_column;
     const bool sorted = sort_column.has_value() && *sort_column == data.columns[column].name;
     std::string label = data.columns[column].name;
     if (sorted) label += sort_direction == services::SortDirection::Descending ? " v" : " ^";
@@ -927,7 +1042,7 @@ ftxui::Element App::render_grid_header(
 ftxui::Element App::render_grid_row(
     const services::PageResult& data, const std::vector<std::size_t>& widths,
     std::size_t row_index, long long first_row_number, int selected_row, int selected_column,
-    bool highlight_column) const {
+    bool highlight_column, int column_offset) const {
   const auto& row = data.row(row_index);
   const bool selected = static_cast<int>(row_index) == selected_row;
 
@@ -935,8 +1050,8 @@ ftxui::Element App::render_grid_row(
   const std::string row_number = std::to_string(first_row_number + static_cast<long long>(row_index));
   cells.push_back(ftxui::text(fit_text(row_number, kRowNumberWidth, true) + " ") | ftxui::dim);
 
-  for (std::size_t column = column_offset_; column < widths.size() && column < row.size();
-       ++column) {
+  for (std::size_t column = static_cast<std::size_t>(std::max(0, column_offset));
+       column < widths.size() && column < row.size(); ++column) {
     const auto& value = row[column];
     const bool numeric = column_is_numeric(data.columns[column].declared_type);
     Element cell =
@@ -971,7 +1086,8 @@ ftxui::Element App::render_grid_row(
 ftxui::Element App::render_grid(const services::PageResult& data, const std::string& title,
                                 int selected_row, int selected_column,
                                 const std::optional<std::string>& sort_column,
-                                services::SortDirection sort_direction, bool focused) const {
+                                services::SortDirection sort_direction, bool focused,
+                                int column_offset) const {
   if (data.columns.empty()) {
     Element panel = ftxui::vbox({
                         ftxui::text(title) | ftxui::bold,
@@ -990,12 +1106,13 @@ ftxui::Element App::render_grid(const services::PageResult& data, const std::str
   const int last = std::min<int>(static_cast<int>(data.rows.size()), first + visible);
 
   Elements lines;
-  lines.push_back(render_grid_header(data, widths, sort_column, sort_direction));
+  lines.push_back(render_grid_header(data, widths, sort_column, sort_direction, selected_column,
+                                     column_offset));
   lines.push_back(ftxui::separatorLight());
   const long long base = data.page_size > 0 ? data.page * data.page_size : 0;
   for (int i = first; i < last; ++i) {
     lines.push_back(render_grid_row(data, widths, static_cast<std::size_t>(i), base, selected_row,
-                                    selected_column, focused));
+                                    selected_column, focused, column_offset));
   }
   for (int i = last; i < first + visible; ++i) lines.push_back(ftxui::text(""));
 
@@ -1115,7 +1232,7 @@ ftxui::Element App::render_browser() const {
                       "  (" + std::to_string(page_.total_rows) + " rows)";
   if (!filter_applied_.empty()) title += "  [filtered]";
   return render_grid(page_, title, selected_row_, selected_column_, sort_column_,
-                     sort_direction_, active_panel_ == Panel::Data);
+                     sort_direction_, active_panel_ == Panel::Data, column_offset_);
 }
 
 ftxui::Element App::render_editor() const {
@@ -1197,12 +1314,15 @@ ftxui::Element App::render_editor() const {
       title = " Results (" + std::to_string(query_changes_) + " rows changed, " +
               format_milliseconds(query_elapsed_ms_) + " ms)";
     }
-    results = render_grid(query_result_, title, -1, -1, std::nullopt,
-                          services::SortDirection::Ascending, false);
+    results = render_grid(query_result_, title, query_selected_row_, query_selected_column_,
+                          std::nullopt, services::SortDirection::Ascending,
+                          query_pane_focused_, query_column_offset_);
   }
 
   Elements panes;
   panes.push_back(editor_pane);
+  // A single statement needs no report; a script does.
+  if (query_statements_.size() > 1) panes.push_back(render_statement_report());
   if (!query_errors_.empty()) {
     Elements errors;
     for (const std::string& error : query_errors_) {
@@ -1214,6 +1334,53 @@ ftxui::Element App::render_editor() const {
   }
   panes.push_back(results);
   return ftxui::vbox(std::move(panes)) | ftxui::flex;
+}
+
+ftxui::Element App::render_statement_report() const {
+  Elements lines;
+  std::size_t index = 1;
+  for (const auto& statement : query_statements_) {
+    // Only the first line of the statement: a multi-line script must not push
+    // the results out of the frame.
+    std::string label = statement.sql;
+    const auto newline = label.find('\n');
+    if (newline != std::string::npos) label.erase(newline);
+    if (label.size() > 48) label = label.substr(0, 47) + "...";
+
+    std::string detail;
+    bool failed = false;
+    if (statement.failed()) {
+      detail = "failed";
+      failed = true;
+    } else if (statement.returned_rows) {
+      detail = std::to_string(statement.rows) + " row(s)";
+    } else if (statement.changes > 0) {
+      detail = std::to_string(statement.changes) + " row(s) changed";
+    } else {
+      detail = "ok";
+    }
+    auto style = failed ? std::function<Element(Element)>(ftxui::color(ftxui::Color::RedLight))
+                        : std::function<Element(Element)>(ftxui::dim);
+    lines.push_back(ftxui::hbox({
+                        ftxui::text(" " + std::to_string(index) + ". ") | ftxui::dim,
+                        ftxui::text(label) | style,
+                        ftxui::filler(),
+                        ftxui::text(detail + " ") | style,
+                    }));
+    ++index;
+  }
+  if (lines.empty()) return ftxui::text("");
+
+  ftxui::Element pane = ftxui::vbox({
+                               ftxui::text(" Statements ") | ftxui::bold,
+                               ftxui::separatorLight(),
+                               ftxui::vbox(std::move(lines)) | ftxui::flex,
+                           }) |
+                        ftxui::borderLight;
+  // Never take more room than the results pane needs.
+  const int height = std::min<int>(static_cast<int>(query_statements_.size()) + 3,
+                                   std::max(3, term_height_ / 3));
+  return pane | ftxui::size(ftxui::HEIGHT, ftxui::EQUAL, height);
 }
 
 ftxui::Element App::render_history_overlay() const {
@@ -1355,13 +1522,13 @@ ftxui::Element App::render_help() const {
       row("F2", "SQL editor"),
       row("F3", "Table structure (schema) view"),
       row("F5", "Refresh structure and data"),
-      row("F6", "Switch between structure and data pane"),
+      row("F6", "Switch pane (structure/data, editor/results)"),
       row("F8", "Query history"),
       row("F10 / q", "Quit"),
       row("Esc", "Back or cancel"),
       row("Up / Down", "Move selection or scroll"),
       row("Left / Right", "Move between columns or cursor"),
-      row("Enter / s", "Cycle sort on the selected column"),
+      row("s", "Cycle sort on the selected column"),
       row("PgUp / PgDn", "Previous / next page"),
       row("Home / End", "First / last row of the page"),
       row("Ctrl+Up/Down", "First / last page"),
@@ -1373,10 +1540,11 @@ ftxui::Element App::render_help() const {
       row("d / Del", "Delete the selected row"),
       row("Ctrl+S", "Commit pending changes"),
       row("Ctrl+Z", "Roll back pending changes"),
-      row("F7", "Export page or table (CSV / JSON)"),
+      row("F7", "Export the focused page or query result"),
       row("p", "Import a CSV file into the table"),
       row("F9", "Database information and integrity check"),
       row("Enter", "Inspect the full value of a cell"),
+      row("Ctrl+E / F6", "Run SQL, then move keys to the results"),
       row("Ctrl+T", "Show the query plan (SQL editor)"),
       row("Ctrl+E", "Execute the SQL editor buffer"),
       ftxui::separatorLight(),
@@ -1603,7 +1771,116 @@ bool App::handle_history_event(const ftxui::Event& event) {
   return true;
 }
 
+// Moves the query result selection, keeping the selection inside the horizontally
+// scrolled window exactly like the table grid does.
+void App::move_query_selection(int delta_row, int delta_column) {
+  if (!query_result_.rows.empty()) {
+    query_selected_row_ = std::clamp(query_selected_row_ + delta_row, 0,
+                                     static_cast<int>(query_result_.rows.size()) - 1);
+  } else {
+    query_selected_row_ = 0;
+  }
+  if (!query_result_.columns.empty()) {
+    query_selected_column_ = std::clamp(query_selected_column_ + delta_column, 0,
+                                        static_cast<int>(query_result_.columns.size()) - 1);
+    if (query_selected_column_ < query_column_offset_) query_column_offset_ = query_selected_column_;
+    if (query_selected_column_ >= query_column_offset_ + kVisibleColumnWindow) {
+      query_column_offset_ = query_selected_column_ - kVisibleColumnWindow + 1;
+    }
+  } else {
+    query_selected_column_ = 0;
+    query_column_offset_ = 0;
+  }
+  query_column_offset_ =
+      std::clamp(query_column_offset_, 0, std::max(0, static_cast<int>(query_result_.columns.size()) - 1));
+}
+
+void App::scroll_query_columns(int delta) {
+  query_column_offset_ = std::clamp(query_column_offset_ + delta, 0,
+                                    std::max(0, static_cast<int>(query_result_.columns.size()) - 1));
+}
+
+bool App::handle_query_result_event(const ftxui::Event& event) {
+  if (event == ftxui::Event::Escape) {
+    query_pane_focused_ = false;
+    set_status("SQL editor focused");
+    return true;
+  }
+  if (event == ftxui::Event::ArrowUp) {
+    move_query_selection(-1, 0);
+    return true;
+  }
+  if (event == ftxui::Event::ArrowDown) {
+    move_query_selection(1, 0);
+    return true;
+  }
+  if (event == ftxui::Event::ArrowLeft) {
+    move_query_selection(0, -1);
+    return true;
+  }
+  if (event == ftxui::Event::ArrowRight) {
+    move_query_selection(0, 1);
+    return true;
+  }
+  if (event == ftxui::Event::ArrowLeftCtrl) {
+    scroll_query_columns(-kVisibleColumnWindow);
+    return true;
+  }
+  if (event == ftxui::Event::ArrowRightCtrl) {
+    scroll_query_columns(kVisibleColumnWindow);
+    return true;
+  }
+  if (event == ftxui::Event::Home) {
+    query_selected_row_ = 0;
+    return true;
+  }
+  if (event == ftxui::Event::End) {
+    query_selected_row_ = std::max(0, static_cast<int>(query_result_.rows.size()) - 1);
+    return true;
+  }
+  if (event == ftxui::Event::Return) {
+    if (query_result_.rows.empty() || query_selected_row_ < 0 ||
+        query_selected_column_ < 0 ||
+        static_cast<std::size_t>(query_selected_column_) >= query_result_.columns.size()) {
+      set_status("Nothing to inspect");
+      return true;
+    }
+    const auto& row = query_result_.row(static_cast<std::size_t>(query_selected_row_));
+    if (static_cast<std::size_t>(query_selected_column_) >= row.size()) {
+      set_status("Nothing to inspect");
+      return true;
+    }
+    const auto& value = row[static_cast<std::size_t>(query_selected_column_)];
+    inspector_text_ = query_result_.columns[static_cast<std::size_t>(query_selected_column_)].name +
+                      ":\n" + (value.is_null() ? std::string{"NULL"} : value.to_display_string());
+    overlay_ = Overlay::Inspect;
+    return true;
+  }
+  return false;
+}
+
 bool App::handle_editor_event(const ftxui::Event& event) {
+  // F6 chooses which pane the keys act on, the same meaning it has in the
+  // browser view. The editor keeps the arrow keys while it has focus so typing
+  // SQL stays natural.
+  if (event == ftxui::Event::F6) {
+    query_pane_focused_ = !query_pane_focused_;
+    set_status(query_pane_focused_ ? "Results pane focused (F6 returns to the editor)"
+                                   : "SQL editor focused");
+    return true;
+  }
+  if (event == ftxui::Event::F7) {
+    // Export what the user is looking at, not a stale page from another view.
+    export_source_is_query_ = query_pane_focused_;
+    if (export_source_is_query_ && query_result_.columns.empty()) {
+      set_status("Run a statement first");
+      return true;
+    }
+    open_export_menu();
+    return true;
+  }
+  if (query_pane_focused_ && handle_query_result_event(event)) return true;
+
   if (event == ftxui::Event::Escape) {
     view_ = View::Browser;
     set_status("");
@@ -1619,28 +1896,7 @@ bool App::handle_editor_event(const ftxui::Event& event) {
     return true;
   }
   if (event == ftxui::Event::CtrlT) {
-    // EXPLAIN QUERY PLAN for the first statement of the buffer.
-    const auto statements = services::split_sql_statements(sql_buffer_.text());
-    if (statements.empty()) {
-      set_status("Nothing to explain");
-      return true;
-    }
-    try {
-      const auto result = database_->execute("EXPLAIN QUERY PLAN " + statements.front());
-      query_result_.columns = result.columns();
-      query_result_.rows = result.rows();
-      query_result_.total_rows = static_cast<long long>(result.row_count());
-      query_result_.page = 0;
-      query_result_.page_size = static_cast<long long>(result.row_count());
-      query_executed_ = true;
-      query_errors_.clear();
-      query_changes_ = 0;
-      query_statement_count_ = 1;
-      query_elapsed_ms_ = 0.0;
-      set_status("Query plan");
-    } catch (const database::DatabaseError& error) {
-      set_status("Explain failed: " + explain(error.what()));
-    }
+    explain_first_statement();
     return true;
   }
   if (event == ftxui::Event::F3) {
@@ -1742,6 +1998,7 @@ bool App::handle_schema_event(const ftxui::Event& event) {
 bool App::handle_browser_event(const ftxui::Event& event) {
   if (event == ftxui::Event::F2) {
     view_ = View::Editor;
+    query_pane_focused_ = false;
     set_status("");
     return true;
   }
@@ -1839,6 +2096,7 @@ bool App::handle_browser_event(const ftxui::Event& event) {
     return true;
   }
   if (event == ftxui::Event::F7) {
+    export_source_is_query_ = false;
     open_export_menu();
     return true;
   }
@@ -1923,6 +2181,13 @@ bool App::dispatch_event(const ftxui::Event& event) {
   if (event == ftxui::Event::Escape) {
     if (overlay_ == Overlay::Inspect) {
       overlay_ = Overlay::None;
+      return true;
+    }
+    // Escape leaves the focused pane first: leaving the whole SQL view because
+    // the results pane had the keys would be a surprise.
+    if (view_ == View::Editor && query_pane_focused_) {
+      query_pane_focused_ = false;
+      set_status("SQL editor focused");
       return true;
     }
     if (view_ != View::Browser) {

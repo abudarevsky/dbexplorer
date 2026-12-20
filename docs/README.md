@@ -31,3 +31,7 @@ inference, all-or-nothing.
 `phase-9/notes.md` — exports: protected targets, confirmed overwrites, atomic
 replacement, documented fidelity (BLOB/REAL/duplicate labels) and one-scan
 streaming via a lazy row cursor.
+
+`phase-10/notes.md` — SQL execution: parser-owned script boundaries via a
+streaming scanner, stop-on-first-error policy, per-statement results and correct
+change attribution, a query result pane with its own selection and export source.

@@ -648,6 +648,12 @@ class CountingDatabase final : public dbexplorer::database::Database {
 
   [[nodiscard]] bool in_transaction() const noexcept override { return inner_.in_transaction(); }
 
+  [[nodiscard]] std::unique_ptr<dbexplorer::database::ScriptScanner> open_script(
+      std::string sql) const override {
+    statements_.push_back(sql);
+    return inner_.open_script(std::move(sql));
+  }
+
   [[nodiscard]] int count_matching(const std::string& needle) const {
     int hits = 0;
     for (const auto& sql : statements_) {
@@ -661,7 +667,7 @@ class CountingDatabase final : public dbexplorer::database::Database {
   void record(const std::string& sql) { statements_.push_back(sql); }
 
   dbexplorer::database::Database& inner_;
-  std::vector<std::string> statements_;
+  mutable std::vector<std::string> statements_;
 };
 
 }  // namespace

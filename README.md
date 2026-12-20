@@ -48,17 +48,18 @@ ctest --test-dir build --output-on-failure
 | `F3` | Table structure |
 | `F4` | Edit the selected cell |
 | `F5` | Refresh |
-| `F6` | Switch pane |
-| `F7` | Export (CSV / JSON) |
+| `F6` | Switch pane (structure/data, SQL editor/results) |
+| `F7` | Export the focused page or query result (CSV / JSON) |
 | `F8` | Query history |
 | `F9` | Database info and integrity check |
 | `F10` / `q` | Quit |
 | `Esc` | Back or cancel |
 | arrows | Navigate |
-| `Enter` | Inspect full value / sort by column |
+| `Enter` | Inspect the full value of a cell |
 | `PgUp` / `PgDn`, `Home` / `End` | Page and row movement |
 | `Ctrl+Up/Down`, `Ctrl+Left/Right` | First/last page, scroll columns |
 | `[` / `]` | Page size |
+| `s` | Sort by the selected column |
 | `Ctrl+F` | Filter |
 | `Ctrl+E` | Execute SQL |
 | `Ctrl+S` / `Ctrl+Z` | Commit / roll back pending changes |
@@ -72,7 +73,7 @@ include/dbexplorer/{database,models,services,ui}   public interfaces
 src/database      SQLite backend behind the Database interface
 src/services      schema inspection, data pages, queries, editing, transfer
 src/ui            FTXUI application (the only FTXUI dependent code)
-tests             Catch2 unit tests for everything except the UI
+tests             Catch2 tests, including keyboard-level UI tests
 docs              per-phase notes, build commands and acceptance criteria
 ```
 

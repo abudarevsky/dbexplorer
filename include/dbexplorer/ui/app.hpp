@@ -55,6 +55,34 @@ class App {
   // Opens the database and runs the terminal UI until the user quits.
   [[nodiscard]] int run();
 
+  // Keyboard entry point shared by the screen loop and the keyboard tests: one
+  // key press goes through exactly the same dispatch, so tests exercise the real
+  // routing, overlays included.
+  void press(const ftxui::Event& event) { dispatch_event(event); }
+
+  // Read-only snapshot for assertions. Copying the state out is deliberate: the
+  // internals stay private.
+  struct UiSnapshot {
+    View view = View::Browser;
+    Overlay overlay = Overlay::None;
+    std::string status;
+    std::string sql_text;
+    // Text of an open prompt, so a test can clear a suggested path.
+    std::string prompt_text;
+    bool query_executed = false;
+    bool query_pane_focused = false;
+    int query_selected_row = 0;
+    int query_selected_column = 0;
+    int query_column_offset = 0;
+    std::vector<std::string> query_columns;
+    std::size_t query_rows = 0;
+    long long query_changes = 0;
+    std::vector<std::string> query_errors;
+    // Object list as the browser shows it, to check DDL refreshes it.
+    std::vector<std::string> object_names;
+  };
+  [[nodiscard]] UiSnapshot snapshot() const;
+
  private:
   // --- data loading ------------------------------------------------------
   void refresh_objects();
@@ -105,6 +133,8 @@ class App {
   // Exports one selection to `target`, asking before replacing an existing file.
   void run_export_to(const std::filesystem::path& target, int selection,
                      const services::ExportOptions& options);
+  // Relists objects after a script ran, so DDL is reflected immediately.
+  void refresh_objects_after_script();
   void submit_confirm(bool accept);
 
   // --- status ------------------------------------------------------------
@@ -119,11 +149,17 @@ class App {
   ftxui::Element render_schema();
   [[nodiscard]] ftxui::Element render_editor() const;
   [[nodiscard]] ftxui::Element render_history_overlay() const;
+  // Per-statement report for scripts: which statements ran, which changed rows
+  // and which failed, instead of a single aggregate count.
+  [[nodiscard]] ftxui::Element render_statement_report() const;
   // Shared grid renderer used by both the table view and query results.
+  // `column_offset` is passed in rather than read from the member so that the
+  // header and the rows of a grid always scroll by the same amount: reading the
+  // member here once misaligned headers and values after Ctrl+Right.
   [[nodiscard]] ftxui::Element render_grid(
       const services::PageResult& data, const std::string& title, int selected_row,
       int selected_column, const std::optional<std::string>& sort_column,
-      services::SortDirection sort_direction, bool focused) const;
+      services::SortDirection sort_direction, bool focused, int column_offset) const;
   [[nodiscard]] ftxui::Element render_help() const;
   [[nodiscard]] ftxui::Element render_filter_prompt() const;
   [[nodiscard]] ftxui::Element render_prompt() const;
@@ -135,11 +171,11 @@ class App {
   [[nodiscard]] ftxui::Element render_grid_header(
       const services::PageResult& data, const std::vector<std::size_t>& widths,
       const std::optional<std::string>& sort_column,
-      services::SortDirection sort_direction) const;
+      services::SortDirection sort_direction, int selected_column, int column_offset) const;
   [[nodiscard]] ftxui::Element render_grid_row(
       const services::PageResult& data, const std::vector<std::size_t>& widths,
       std::size_t row_index, long long first_row_number, int selected_row,
-      int selected_column, bool highlight_column) const;
+      int selected_column, bool highlight_column, int column_offset) const;
   [[nodiscard]] std::vector<std::size_t> compute_column_widths(
       const services::PageResult& data) const;
 
@@ -185,6 +221,19 @@ class App {
 
   // SQL editor state.
   void execute_query();
+  // EXPLAIN QUERY PLAN for the first statement of the editor buffer.
+  void explain_first_statement();
+  // Navigation and inspection of the query result pane. Returns false when the
+  // key belongs to the SQL editor instead.
+  bool handle_query_result_event(const ftxui::Event& event);
+  void move_query_selection(int delta_row, int delta_column);
+  void scroll_query_columns(int delta);
+  // Applies a freshly executed statement to the results pane, resetting its own
+  // selection state (a new result set must not keep an old cursor position).
+  void apply_query_result(const services::PageResult& result, const std::string& status);
+  // The page the F7 export acts on: the query results when they are the focused
+  // source, the table page otherwise.
+  const services::PageResult& export_source() const;
   // Refuses SQL and CSV work while the grid edit transaction is open, so that
   // one feature can never commit or discard another one's pending edits.
   [[nodiscard]] bool grid_transaction_blocks(const char* operation);
@@ -204,9 +253,22 @@ class App {
   services::PageResult query_result_;
   bool query_executed_ = false;
   std::vector<std::string> query_errors_;
+  // Per-statement report of the last script, so the UI can say what ran.
+  std::vector<services::StatementOutcome> query_statements_;
+  std::size_t query_attempted_ = 0;
+  // Continuing past the first error is an explicit, visible choice.
+  bool query_continue_on_error_ = false;
   long long query_changes_ = 0;
   std::size_t query_statement_count_ = 0;
   double query_elapsed_ms_ = 0.0;
+
+  // Query results have their own selection, scroll and column window: sharing
+  // the browser's state made the two views fight over one cursor.
+  int query_selected_row_ = 0;
+  int query_selected_column_ = 0;
+  int query_column_offset_ = 0;
+  // True while the results pane (not the SQL editor) has the keyboard.
+  bool query_pane_focused_ = false;
   int history_selection_ = 0;
 
   // Definition of the selected index or trigger (data-free objects).
@@ -226,6 +288,8 @@ class App {
   // that row even if the page is refreshed underneath it.
   // The export the user just confirmed overwriting, replayed with permission.
   std::optional<std::filesystem::path> pending_export_target_;
+  // True when the export menu was opened for the SQL result rather than the grid.
+  bool export_source_is_query_ = false;
   std::optional<services::RowIdentity> pending_identity_;
   std::vector<database::SqlValue> pending_delete_keys_;
   services::TextBuffer prompt_buffer_;

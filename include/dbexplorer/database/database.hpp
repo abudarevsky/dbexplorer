@@ -3,10 +3,12 @@
 #include <filesystem>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "dbexplorer/database/result_set.hpp"
 #include "dbexplorer/database/row_cursor.hpp"
+#include "dbexplorer/database/script_scanner.hpp"
 #include "dbexplorer/database/sql_value.hpp"
 
 namespace dbexplorer::database {
@@ -47,6 +49,13 @@ class Database {
   // statement until it is destroyed, so it must outlive the loop that uses it.
   [[nodiscard]] virtual std::unique_ptr<RowCursor> scan(
       const std::string& sql, const std::vector<SqlValue>& params = {}) = 0;
+
+  // Starts streaming the statements of a script. Each statement is prepared by
+  // the backend parser only when it is asked for, so a script whose later
+  // statements depend on earlier ones still works. Throws DatabaseError when no
+  // connection is open.
+  [[nodiscard]] virtual std::unique_ptr<ScriptScanner> open_script(
+      std::string sql) const = 0;
 
   // Rows affected by the last data-modifying statement.
   [[nodiscard]] long long changes() const noexcept { return changes_; }

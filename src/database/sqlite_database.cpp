@@ -351,6 +351,22 @@ std::unique_ptr<RowCursor> SqliteDatabase::scan(const std::string& sql,
   return cursor;
 }
 
+namespace {
+
+// The leading keyword of a statement, with comments skipped. Used to decide
+// whether SQLite's change counter says anything about this statement at all.
+std::string leading_keyword(std::string_view sql) {
+  sql = strip_leading_sql_comments(sql);
+  const auto end = sql.find_first_of(" \t\r\n(");
+  std::string keyword{sql.substr(0, end)};
+  for (char& c : keyword) {
+    c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+  }
+  return keyword;
+}
+
+}  // namespace
+
 ResultSet SqliteDatabase::execute(const std::string& sql,
                                  const std::vector<SqlValue>& params) {
   auto cursor = scan(sql, params);
@@ -358,8 +374,73 @@ ResultSet SqliteDatabase::execute(const std::string& sql,
   std::vector<std::vector<SqlValue>> rows;
   std::vector<SqlValue> row;
   while (cursor->next(row)) rows.push_back(row);
-  set_changes(sqlite3_changes(handle_.get()));
+
+  // `sqlite3_changes` only describes INSERT/UPDATE/DELETE/REPLACE; for anything
+  // else it still holds the previous statement's count, which would be reported
+  // as if this statement had modified rows. Everything else reports zero.
+  const std::string keyword = leading_keyword(sql);
+  const bool modifies = keyword == "INSERT" || keyword == "UPDATE" || keyword == "DELETE" ||
+                        keyword == "REPLACE";
+  set_changes(modifies ? sqlite3_changes(handle_.get()) : 0);
   return ResultSet{std::move(columns), std::move(rows)};
+}
+
+class ScriptCursor final : public ScriptScanner {
+ public:
+  ScriptCursor(sqlite3* handle, std::string sql)
+      : handle_(handle), text_(std::move(sql)) {}
+
+  bool next(std::string& statement) override {
+    if (error_.empty() && trailing_.empty()) advance();
+    if (!pending_valid_) return false;
+    statement = std::move(pending_);
+    pending_valid_ = false;
+    return true;
+  }
+
+ private:
+  // Asks SQLite where the next statement ends. Preparing here (rather than
+  // splitting the whole script up front) means a statement is only compiled
+  // once everything before it has run.
+  void advance() {
+    const char* cursor = text_.data() + position_;
+    const char* const end = text_.data() + text_.size();
+    while (cursor < end) {
+      sqlite3_stmt* raw_stmt = nullptr;
+      const char* tail = nullptr;
+      const int rc =
+          sqlite3_prepare_v2(handle_, cursor, static_cast<int>(end - cursor), &raw_stmt, &tail);
+      if (rc == SQLITE_OK && raw_stmt == nullptr) {
+        // Only whitespace or comments are left: the script is exhausted.
+        position_ = static_cast<std::size_t>(cursor - text_.data());
+        return;
+      }
+      if (rc != SQLITE_OK) {
+        if (raw_stmt != nullptr) sqlite3_finalize(raw_stmt);
+        trailing_.assign(cursor, static_cast<std::size_t>(end - cursor));
+        error_ = "Cannot parse the rest of the script: " + std::string{sqlite3_errmsg(handle_)};
+        return;
+      }
+      pending_.assign(cursor, static_cast<std::size_t>(tail - cursor));
+      pending_valid_ = true;
+      position_ = static_cast<std::size_t>(tail - text_.data());
+      sqlite3_finalize(raw_stmt);
+      return;
+    }
+  }
+
+  sqlite3* handle_;
+  std::string text_;
+  std::size_t position_ = 0;
+  std::string pending_;
+  bool pending_valid_ = false;
+};
+
+std::unique_ptr<ScriptScanner> SqliteDatabase::open_script(std::string sql) const {
+  if (handle_ == nullptr || !is_open_) {
+    throw DatabaseError("Database is not open", SQLITE_MISUSE);
+  }
+  return std::make_unique<ScriptCursor>(handle_.get(), std::move(sql));
 }
 
 bool SqliteDatabase::in_transaction() const noexcept {
