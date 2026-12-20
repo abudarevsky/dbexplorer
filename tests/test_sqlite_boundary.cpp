@@ -1,0 +1,273 @@
+#include <filesystem>
+#include <string>
+#include <vector>
+
+#include <sqlite3.h>
+
+#include "catch_amalgamated.hpp"
+#include "test_fixture.hpp"
+
+#include "dbexplorer/database/database.hpp"
+#include "dbexplorer/database/database_error.hpp"
+#include "dbexplorer/database/result_set.hpp"
+#include "dbexplorer/database/sql_value.hpp"
+#include "dbexplorer/database/sqlite_database.hpp"
+
+namespace {
+using dbexplorer::database::Database;
+using dbexplorer::database::DatabaseError;
+using dbexplorer::database::SqlValue;
+
+std::unique_ptr<Database> open_temp(const std::string& name) {
+  const auto path = std::filesystem::temp_directory_path() /
+                    ("dbexplorer_boundary_" + name + ".db");
+  std::error_code ec;
+  std::filesystem::remove(path, ec);
+  auto db = dbexplorer::database::make_sqlite_database();
+  db->open(path);
+  return db;
+}
+}  // namespace
+
+TEST_CASE("Values round trip through the backend unchanged", "[sqlite][values]") {
+  auto db = open_temp("roundtrip");
+  db->execute("CREATE TABLE v (id INTEGER PRIMARY KEY, value BLOB)");
+
+  const std::vector<SqlValue> values = {
+      SqlValue{},                                    // NULL
+      SqlValue{std::string{}},                       // empty text
+      SqlValue{std::vector<std::uint8_t>{}},        // empty BLOB
+      SqlValue{std::string{"a\0b", 3}},             // embedded NUL
+      SqlValue{std::string{"héllo — 日本語 🎉"}},   // non-ASCII
+      SqlValue{std::vector<std::uint8_t>{0x00, 0xFF, 0x00, 0x7F}},
+      SqlValue{std::numeric_limits<std::int64_t>::max()},
+      SqlValue{std::numeric_limits<std::int64_t>::min()},
+      SqlValue{2.5},
+  };
+
+  for (std::size_t i = 0; i < values.size(); ++i) {
+    db->execute("INSERT INTO v (id, value) VALUES (?1, ?2)",
+                {SqlValue{static_cast<std::int64_t>(i)}, values[i]});
+  }
+
+  const auto rows = db->execute("SELECT value FROM v ORDER BY id").rows();
+  REQUIRE(rows.size() == values.size());
+  for (std::size_t i = 0; i < rows.size(); ++i) {
+    INFO("value index " << i);
+    REQUIRE(rows[i][0].type() == values[i].type());
+    if (values[i].is_null()) continue;
+    if (values[i].type() == dbexplorer::database::SqlType::Blob) {
+      REQUIRE(rows[i][0].as_blob() == values[i].as_blob());
+    } else {
+      REQUIRE(rows[i][0].as_text().value_or("") == values[i].as_text().value_or(""));
+    }
+  }
+
+  // NULL, empty text and empty BLOB stay three distinct things.
+  REQUIRE(rows[0][0].is_null());
+  REQUIRE(rows[1][0].type() == dbexplorer::database::SqlType::Text);
+  REQUIRE(rows[2][0].type() == dbexplorer::database::SqlType::Blob);
+  REQUIRE(rows[2][0].as_blob().empty());
+  REQUIRE(rows[1][0].to_display_string().empty());
+
+  // int64 boundaries survive exactly.
+  REQUIRE(rows[6][0].as_integer().value_or(0) == std::numeric_limits<std::int64_t>::max());
+  REQUIRE(rows[7][0].as_integer().value_or(0) == std::numeric_limits<std::int64_t>::min());
+}
+
+TEST_CASE("Parameter count mismatches are deterministic", "[sqlite][params]") {
+  auto db = open_temp("params");
+  db->execute("CREATE TABLE t (a INTEGER, b INTEGER)");
+
+  REQUIRE_THROWS_AS(db->execute("INSERT INTO t (a, b) VALUES (?1, ?2)", {SqlValue{1LL}}),
+                    DatabaseError);
+  REQUIRE_THROWS_AS(db->execute("INSERT INTO t (a, b) VALUES (?1, ?2)",
+                                {SqlValue{1LL}, SqlValue{2LL}, SqlValue{3LL}}),
+                    DatabaseError);
+  // No parameters supplied for a statement without placeholders is fine.
+  REQUIRE_NOTHROW(db->execute("INSERT INTO t (a, b) VALUES (1, 2)"));
+  REQUIRE(db->execute("SELECT COUNT(*) FROM t").row(0)[0].as_integer().value_or(0) == 1);
+}
+
+TEST_CASE("Executing on a closed connection is a misuse, not a crash", "[sqlite][lifecycle]") {
+  auto db = dbexplorer::database::make_sqlite_database();
+  REQUIRE_FALSE(db->is_open());
+  REQUIRE_FALSE(db->in_transaction());
+  REQUIRE_THROWS_AS(db->execute("SELECT 1"), DatabaseError);
+  // Repeated close is a no-op.
+  REQUIRE_NOTHROW(db->close());
+  REQUIRE_NOTHROW(db->close());
+
+  const auto path = std::filesystem::temp_directory_path() / "dbexplorer_lifecycle.db";
+  std::error_code ec;
+  std::filesystem::remove(path, ec);
+  db->open(path);
+  REQUIRE(db->is_open());
+  db->execute("CREATE TABLE t (a INTEGER)");
+  // Reopen closes the previous handle through its RAII owner.
+  db->open(path);
+  REQUIRE(db->execute("SELECT COUNT(*) FROM sqlite_master").row(0)[0].as_integer().value_or(-1) >= 0);
+  db->close();
+  REQUIRE_FALSE(db->is_open());
+  REQUIRE_FALSE(db->in_transaction());
+  REQUIRE_THROWS_AS(db->execute("SELECT 1"), DatabaseError);
+  std::filesystem::remove(path, ec);
+}
+
+TEST_CASE("A moved database keeps exactly one owner of the handle", "[sqlite][lifecycle]") {
+  const auto path = std::filesystem::temp_directory_path() / "dbexplorer_move.db";
+  std::error_code ec;
+  std::filesystem::remove(path, ec);
+
+  {
+    dbexplorer::database::SqliteDatabase original;
+    original.open(path);
+    REQUIRE(original.is_open());
+
+    dbexplorer::database::SqliteDatabase moved{std::move(original)};
+    REQUIRE_FALSE(original.is_open());
+    REQUIRE(moved.is_open());
+    REQUIRE_NOTHROW(moved.execute("CREATE TABLE t (a INTEGER)"));
+    // The moved-from object is inert and must not close the live handle.
+    REQUIRE_FALSE(original.in_transaction());
+
+    dbexplorer::database::SqliteDatabase assigned;
+    assigned = std::move(moved);
+    REQUIRE_FALSE(moved.is_open());
+    REQUIRE(assigned.is_open());
+    REQUIRE_NOTHROW(assigned.execute("INSERT INTO t (a) VALUES (1)"));
+    REQUIRE(assigned.execute("SELECT COUNT(*) FROM t").row(0)[0].as_integer().value_or(0) == 1);
+  }
+  std::filesystem::remove(path, ec);
+}
+
+TEST_CASE("Empty and comment-only SQL is a clear validation error", "[sqlite][sql]") {
+  auto db = open_temp("empty_sql");
+  REQUIRE_THROWS_AS(db->execute(""), DatabaseError);
+  REQUIRE_THROWS_AS(db->execute("   \n\t "), DatabaseError);
+  REQUIRE_THROWS_AS(db->execute("-- nothing here"), DatabaseError);
+  REQUIRE_THROWS_AS(db->execute("/* nothing here */"), DatabaseError);
+  // Trailing semicolon and trailing comment are accepted.
+  REQUIRE_NOTHROW(db->execute("SELECT 1;"));
+  REQUIRE_NOTHROW(db->execute("SELECT 1 -- done"));
+}
+
+TEST_CASE("Trailing executable SQL is rejected instead of dropped", "[sqlite][sql]") {
+  auto db = open_temp("multi_statement");
+  db->execute("CREATE TABLE t (a INTEGER)");
+  REQUIRE_THROWS_AS(db->execute("SELECT 1; SELECT 2"), DatabaseError);
+  REQUIRE_THROWS_AS(db->execute("INSERT INTO t (a) VALUES (1); DROP TABLE t"),
+                    DatabaseError);
+  // The rejected statements left the table alone.
+  REQUIRE_NOTHROW(db->execute("SELECT COUNT(*) FROM t"));
+}
+
+TEST_CASE("Read-only opens use the literal path and refuse writes", "[sqlite][readonly]") {
+  const auto directory = std::filesystem::temp_directory_path() / "dbexplorer ro dir";
+  std::error_code ec;
+  std::filesystem::create_directories(directory, ec);
+
+  // Each of these characters has a special meaning in a file: URI.
+  for (const std::string name : {"plain.db", "with space.db", "hash#tag.db",
+                                 "question?mark.db", "percent%20sign.db"}) {
+    const auto path = directory / name;
+    std::filesystem::remove(path, ec);
+    {
+      auto writer = dbexplorer::database::make_sqlite_database();
+      writer->open(path);
+      writer->execute("CREATE TABLE t (a INTEGER)");
+      writer->execute("INSERT INTO t (a) VALUES (7)");
+    }
+
+    auto reader = dbexplorer::database::make_sqlite_database();
+    INFO(name);
+    REQUIRE_NOTHROW(reader->open(path, true));
+    REQUIRE(reader->is_open());
+    REQUIRE(reader->execute("SELECT a FROM t").row(0)[0].as_integer().value_or(0) == 7);
+    REQUIRE_THROWS_AS(reader->execute("INSERT INTO t (a) VALUES (8)"), DatabaseError);
+    reader->close();
+
+    // The reader must never have created or truncated the file.
+    REQUIRE(std::filesystem::exists(path));
+    std::filesystem::remove(path, ec);
+  }
+
+  // A missing database is not created by a read-only open.
+  const auto missing = directory / "does_not_exist.db";
+  std::filesystem::remove(missing, ec);
+  auto reader = dbexplorer::database::make_sqlite_database();
+  REQUIRE_THROWS_AS(reader->open(missing, true), DatabaseError);
+  REQUIRE_FALSE(std::filesystem::exists(missing));
+  std::filesystem::remove_all(directory, ec);
+}
+
+TEST_CASE("Float to integer conversion is guarded", "[values][numeric]") {
+  REQUIRE(SqlValue{3.0}.as_integer().value_or(-1) == 3);
+  REQUIRE(SqlValue{-2.0}.as_integer().value_or(0) == -2);
+  REQUIRE_FALSE(SqlValue{2.5}.as_integer().has_value());
+  REQUIRE_FALSE(SqlValue{std::numeric_limits<double>::infinity()}.as_integer().has_value());
+  REQUIRE_FALSE(SqlValue{-std::numeric_limits<double>::infinity()}.as_integer().has_value());
+  REQUIRE_FALSE(SqlValue{std::numeric_limits<double>::quiet_NaN()}.as_integer().has_value());
+  REQUIRE_FALSE(SqlValue{1e300}.as_integer().has_value());
+  REQUIRE_FALSE(SqlValue{-1e300}.as_integer().has_value());
+  // Text that looks like a number still converts; junk does not.
+  REQUIRE(SqlValue{"42"}.as_integer().value_or(0) == 42);
+  REQUIRE_FALSE(SqlValue{"42abc"}.as_integer().has_value());
+  REQUIRE_FALSE(SqlValue{"not a number"}.as_integer().has_value());
+}
+
+TEST_CASE("Diagnostics name extended result codes", "[sqlite][diagnostics]") {
+  using dbexplorer::database::DatabaseError;
+  REQUIRE(DatabaseError::name_for(SQLITE_CONSTRAINT_UNIQUE) == "SQLITE_CONSTRAINT_UNIQUE");
+  REQUIRE(DatabaseError::name_for(SQLITE_CONSTRAINT_FOREIGNKEY) ==
+          "SQLITE_CONSTRAINT_FOREIGNKEY");
+  REQUIRE(DatabaseError::name_for(SQLITE_BUSY) == "SQLITE_BUSY");
+  REQUIRE(DatabaseError::name_for(SQLITE_LOCKED) == "SQLITE_LOCKED");
+  REQUIRE(DatabaseError::name_for(SQLITE_BUSY_SNAPSHOT) == "SQLITE_BUSY_SNAPSHOT");
+  // An unknown extension keeps its actual code visible.
+  REQUIRE(DatabaseError::name_for(5 | (9 << 8)) == "SQLITE_BUSY (extended 2309)");
+  REQUIRE(DatabaseError::name_for(0x1234) == "SQLITE_CODE_4660");
+
+  auto db = open_temp("constraint_names");
+  db->execute("CREATE TABLE u (a INTEGER PRIMARY KEY)");
+  db->execute("INSERT INTO u (a) VALUES (1)");
+  // Extended result codes are enabled on open, so the precise diagnosis
+  // survives instead of collapsing to SQLITE_CONSTRAINT.
+  try {
+    db->execute("INSERT INTO u (a) VALUES (1)");
+    FAIL("duplicate primary key should fail");
+  } catch (const DatabaseError& error) {
+    REQUIRE(error.error_code() == SQLITE_CONSTRAINT_PRIMARYKEY);
+    REQUIRE(error.primary_code() == SQLITE_CONSTRAINT);
+    REQUIRE(DatabaseError::name_for(error.error_code()) == "SQLITE_CONSTRAINT_PRIMARYKEY");
+  }
+  db->execute("CREATE TABLE w (a INTEGER, b INTEGER)");
+  db->execute("CREATE UNIQUE INDEX w_ab ON w (a, b)");
+  db->execute("INSERT INTO w (a, b) VALUES (1, 1)");
+  try {
+    db->execute("INSERT INTO w (a, b) VALUES (1, 1)");
+    FAIL("duplicate unique key should fail");
+  } catch (const DatabaseError& error) {
+    REQUIRE(error.error_code() == SQLITE_CONSTRAINT_UNIQUE);
+    REQUIRE(error.primary_code() == SQLITE_CONSTRAINT);
+    REQUIRE(DatabaseError::name_for(error.error_code()) == "SQLITE_CONSTRAINT_UNIQUE");
+  }
+
+  // BUSY and LOCKED are reachable through a second writer without waiting for
+  // the busy timeout: the second connection holds a write lock.
+  auto holder = open_temp("busy_holder");
+  holder->execute("CREATE TABLE t (a INTEGER)");
+  holder->begin_transaction();
+  holder->execute("INSERT INTO t (a) VALUES (1)");
+  auto other = open_temp("busy_reader");
+  // A short timeout keeps the test quick; the outcome must not depend on it.
+  other->execute("PRAGMA busy_timeout = 50");
+  other->execute("ATTACH DATABASE '" + holder->path().string() + "' AS other");
+  try {
+    other->execute("INSERT INTO other.t (a) VALUES (2)");
+    FAIL("a held write lock should report BUSY");
+  } catch (const DatabaseError& error) {
+    REQUIRE(error.primary_code() == SQLITE_BUSY);
+    REQUIRE(DatabaseError::name_for(error.error_code()).starts_with("SQLITE_BUSY"));
+  }
+}

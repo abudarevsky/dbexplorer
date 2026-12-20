@@ -21,3 +21,6 @@ phase 1 notes are written against.
 
 `phase-6/notes.md` — safe mutations: whole-key row identity, savepoints,
 transaction ownership, UTF-8 text buffer, guarded quit.
+
+`phase-7/notes.md` — SQLite boundary hardening: value fidelity, single-statement
+API, read-only opens, extended result codes.

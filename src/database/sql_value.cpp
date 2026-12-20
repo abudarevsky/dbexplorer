@@ -1,13 +1,11 @@
 #include "dbexplorer/database/sql_value.hpp"
 
+#include <cmath>
+#include <cstdint>
+#include <limits>
 #include <sstream>
 
 namespace dbexplorer::database {
-
-namespace {
-// Blob payloads larger than this are summarised instead of being rendered.
-constexpr std::size_t kBlobPreviewBytes = 32;
-}  // namespace
 
 SqlValue::SqlValue(std::int64_t value) : storage_(value) {}
 SqlValue::SqlValue(int value) : storage_(static_cast<std::int64_t>(value)) {}
@@ -31,11 +29,16 @@ SqlType SqlValue::type() const noexcept {
 std::optional<std::int64_t> SqlValue::as_integer() const {
   if (const auto* value = std::get_if<std::int64_t>(&storage_)) return *value;
   if (const auto* value = std::get_if<double>(&storage_)) {
-    // Only convert when the double has no fractional part.
+    // Casting a non-finite or out-of-range double to an integer is undefined
+    // behaviour, so those values are reported as "not an integer" instead.
     const double d = *value;
-    if (d == static_cast<double>(static_cast<std::int64_t>(d))) {
-      return static_cast<std::int64_t>(d);
+    if (!std::isfinite(d)) return std::nullopt;
+    if (d < static_cast<double>(std::numeric_limits<std::int64_t>::min()) ||
+        d > static_cast<double>(std::numeric_limits<std::int64_t>::max())) {
+      return std::nullopt;
     }
+    if (d != std::floor(d)) return std::nullopt;
+    return static_cast<std::int64_t>(d);
   }
   if (const auto* value = std::get_if<std::string>(&storage_)) {
     try {
@@ -91,11 +94,9 @@ std::string SqlValue::to_display_string() const {
 }
 
 std::string SqlValue::blob_description() const {
-  const std::size_t size = as_blob().size();
-  if (size <= kBlobPreviewBytes) {
-    return "<BLOB " + std::to_string(size) + " bytes>";
-  }
-  return "<BLOB " + std::to_string(size) + " bytes>";
+  // Display only: the payload is never rewritten, and an empty BLOB keeps its
+  // own description instead of looking like NULL.
+  return "<BLOB " + std::to_string(as_blob().size()) + " bytes>";
 }
 
 }  // namespace dbexplorer::database

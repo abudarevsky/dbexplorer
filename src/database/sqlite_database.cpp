@@ -42,30 +42,82 @@ class Statement {
   sqlite3_stmt* stmt_ = nullptr;
 };
 
-// Binds one SqlValue to a SQLite parameter slot.
+// True when nothing but whitespace remains, so a trailing `;` (or a trailing
+// comment) does not look like a second statement.
+bool only_whitespace(std::string_view text) noexcept {
+  for (const char c : text) {
+    if (c != ' ' && c != '\t' && c != '\n' && c != '\r' && c != '\f' && c != '\v') {
+      return false;
+    }
+  }
+  return true;
+}
+
+// Skips leading whitespace and `--` / `/* */` comments, then reports what is
+// left. Used to decide whether unconsumed SQL follows the statement.
+std::string_view strip_leading_sql_comments(std::string_view text) noexcept {
+  std::size_t i = 0;
+  while (i < text.size()) {
+    const char c = text[i];
+    if (c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' || c == '\v') {
+      ++i;
+    } else if (c == '-' && i + 1 < text.size() && text[i + 1] == '-') {
+      while (i < text.size() && text[i] != '\n') ++i;
+    } else if (c == '/' && i + 1 < text.size() && text[i + 1] == '*') {
+      i += 2;
+      while (i + 1 < text.size() && !(text[i] == '*' && text[i + 1] == '/')) ++i;
+      i = (i + 1 < text.size()) ? i + 2 : text.size();
+    } else {
+      break;
+    }
+  }
+  return text.substr(i);
+}
+
+// A statement is empty when it holds nothing but whitespace and comments; the
+// single-statement API treats that as a validation error rather than a no-op.
+bool is_blank_statement(const std::string& sql) {
+  return strip_leading_sql_comments(sql).empty();
+}
+
+[[noreturn]] void throw_sql_error(sqlite3* handle, const std::string& sql, int error_code);
+
+// Binds one SqlValue, reporting the bind result instead of ignoring it.
 void bind_value(sqlite3_stmt* stmt, int index, const SqlValue& value) {
+  int rc = SQLITE_OK;
   switch (value.type()) {
     case SqlType::Null:
-      sqlite3_bind_null(stmt, index);
+      rc = sqlite3_bind_null(stmt, index);
       break;
     case SqlType::Integer:
-      sqlite3_bind_int64(stmt, index, std::get<std::int64_t>(value.storage()));
+      rc = sqlite3_bind_int64(stmt, index, std::get<std::int64_t>(value.storage()));
       break;
     case SqlType::Real:
-      sqlite3_bind_double(stmt, index, std::get<double>(value.storage()));
+      rc = sqlite3_bind_double(stmt, index, std::get<double>(value.storage()));
       break;
     case SqlType::Text: {
       const auto& text = std::get<std::string>(value.storage());
-      sqlite3_bind_text(stmt, index, text.data(), static_cast<int>(text.size()),
-                        SQLITE_TRANSIENT);
+      rc = sqlite3_bind_text(stmt, index, text.data(), static_cast<int>(text.size()),
+                             SQLITE_TRANSIENT);
       break;
     }
     case SqlType::Blob: {
       const auto& blob = std::get<std::vector<std::uint8_t>>(value.storage());
-      sqlite3_bind_blob(stmt, index, blob.data(), static_cast<int>(blob.size()),
-                        SQLITE_TRANSIENT);
+      // SQLite maps a NULL payload pointer to SQL NULL, so an empty BLOB needs
+      // a real (zero length) pointer to stay a BLOB.
+      static const std::uint8_t kEmptyByte = 0;
+      const std::uint8_t* payload =
+          blob.empty() ? &kEmptyByte : blob.data();
+      rc = sqlite3_bind_blob(stmt, index, payload, static_cast<int>(blob.size()),
+                             SQLITE_TRANSIENT);
       break;
     }
+  }
+  if (rc != SQLITE_OK) {
+    const char* message = sqlite3_errmsg(sqlite3_db_handle(stmt));
+    throw DatabaseError(std::string{"Cannot bind parameter "} + std::to_string(index) +
+                            ": " + (message != nullptr ? message : "bind failed"),
+                        rc);
   }
 }
 
@@ -82,11 +134,17 @@ SqlValue column_value(sqlite3_stmt* stmt, int index) {
       if (data != nullptr && size > 0) {
         blob.assign(data, data + size);
       }
+      // An empty BLOB stays a BLOB: the storage class is what distinguishes it
+      // from NULL and from empty text.
       return SqlValue{std::move(blob)};
     }
     case SQLITE_TEXT: {
-      const auto* text = reinterpret_cast<const char*>(sqlite3_column_text(stmt, index));
-      return SqlValue{std::string{text != nullptr ? text : ""}};
+      // The explicit length keeps embedded NUL bytes and non-ASCII text intact.
+      const int size = sqlite3_column_bytes(stmt, index);
+      const unsigned char* text = sqlite3_column_text(stmt, index);
+      if (text == nullptr || size <= 0) return SqlValue{std::string{}};
+      return SqlValue{std::string{reinterpret_cast<const char*>(text),
+                                  static_cast<std::size_t>(size)}};
     }
     case SQLITE_NULL:
     default:
@@ -94,8 +152,7 @@ SqlValue column_value(sqlite3_stmt* stmt, int index) {
   }
 }
 
-[[noreturn]] void throw_sql_error(sqlite3* handle, const std::string& sql,
-                                  int error_code) {
+[[noreturn]] void throw_sql_error(sqlite3* handle, const std::string& sql, int error_code) {
   const char* message = sqlite3_errmsg(handle);
   std::string text = (message != nullptr) ? message : "unknown SQLite error";
   std::string prefix = "SQL " + sql.substr(0, 60);
@@ -112,6 +169,7 @@ void SqliteDatabase::HandleDeleter::operator()(sqlite3* handle) const noexcept {
 SqliteDatabase::SqliteDatabase() = default;
 
 SqliteDatabase::~SqliteDatabase() {
+  // The unique_ptr deleter is the single owner that closes the handle.
   close();
 }
 
@@ -138,35 +196,41 @@ void SqliteDatabase::open(const std::filesystem::path& path, bool read_only) {
   close();
 
   sqlite3* handle = nullptr;
-  int flags =
-      SQLITE_OPEN_URI | (read_only ? SQLITE_OPEN_READONLY
-                                   : SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE);
-  // The URI form carries the "?mode=ro" option used for read-only opens.
-  const std::string target =
-      read_only ? "file:" + path.string() + "?mode=ro" : path.string();
+  // Literal filesystem path plus explicit open flags. Building a `file:` URI
+  // would need every reserved character (#, ?, %, spaces) escaped, and getting
+  // that wrong silently opens a different database.
+  const int flags = read_only ? SQLITE_OPEN_READONLY
+                              : (SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE);
+  const std::string target = path.string();
   const int rc = sqlite3_open_v2(target.c_str(), &handle, flags, nullptr);
   if (rc != SQLITE_OK) {
     const std::string message =
         handle != nullptr ? sqlite3_errmsg(handle) : "cannot open database";
     if (handle != nullptr) sqlite3_close_v2(handle);
-    throw DatabaseError("Failed to open " + path.string() + ": " + message, rc);
+    throw DatabaseError("Failed to open " + target + ": " + message, rc);
   }
   handle_ = std::unique_ptr<sqlite3, HandleDeleter>(handle);
+  // SQLite only returns extended result codes (SQLITE_CONSTRAINT_UNIQUE,
+  // SQLITE_BUSY_SNAPSHOT, ...) when they are explicitly enabled; without this
+  // every constraint failure collapses to SQLITE_CONSTRAINT.
+  sqlite3_extended_result_codes(handle, 1);
   set_path(path);
   set_open(true);
 
-  // Reasonable defaults for a browsing tool.
-  execute("PRAGMA foreign_keys = ON");
-  execute("PRAGMA busy_timeout = 3000");
+  // Reasonable defaults for a browsing tool. A PRAGMA that cannot run means the
+  // connection is not usable, so it is reported and the handle is released.
+  try {
+    execute("PRAGMA foreign_keys = ON");
+    execute("PRAGMA busy_timeout = 3000");
+  } catch (...) {
+    close();
+    throw;
+  }
 }
 
 void SqliteDatabase::close() {
-  if (!is_open_) return;
-  if (handle_ != nullptr) {
-    // Failures on close are not actionable for a viewer application.
-    sqlite3_close_v2(handle_.get());
-    handle_.reset();
-  }
+  // Releasing the handle is the only close path; repeated calls are no-ops.
+  handle_.reset();
   set_open(false);
   changes_ = 0;
 }
@@ -174,19 +238,50 @@ void SqliteDatabase::close() {
 ResultSet SqliteDatabase::execute(const std::string& sql,
                                  const std::vector<SqlValue>& params) {
   if (handle_ == nullptr || !is_open_) {
-    throw DatabaseError("Database is not open");
+    throw DatabaseError("Database is not open", SQLITE_MISUSE);
+  }
+  if (is_blank_statement(sql)) {
+    throw DatabaseError("No SQL statement to execute (empty or comment only)",
+                        SQLITE_MISUSE);
   }
 
+  const char* tail = nullptr;
   sqlite3_stmt* raw_stmt = nullptr;
   const int prepare_rc = sqlite3_prepare_v2(handle_.get(), sql.c_str(),
                                             static_cast<int>(sql.size()),
-                                            &raw_stmt, nullptr);
+                                            &raw_stmt, &tail);
   if (prepare_rc != SQLITE_OK) {
     if (raw_stmt != nullptr) sqlite3_finalize(raw_stmt);
     throw_sql_error(handle_.get(), sql, prepare_rc);
   }
   // Ownership of the prepared statement moves into the RAII wrapper.
   const Statement stmt{raw_stmt};
+
+  // The API executes exactly one statement. Anything executable left over is
+  // rejected instead of silently dropped; a trailing `;` or comment is fine.
+  std::string_view remaining{tail != nullptr ? tail : ""};
+  while (true) {
+    remaining = strip_leading_sql_comments(remaining);
+    if (!remaining.empty() && remaining.front() == ';') {
+      remaining = remaining.substr(1);
+      continue;
+    }
+    break;
+  }
+  if (!only_whitespace(remaining)) {
+    throw DatabaseError(
+        "This API executes one statement at a time; more SQL follows the "
+        "statement",
+        SQLITE_MISUSE);
+  }
+
+  const int expected = sqlite3_bind_parameter_count(stmt.get());
+  if (static_cast<int>(params.size()) != expected) {
+    throw DatabaseError("The statement takes " + std::to_string(expected) +
+                            " parameter(s) but " + std::to_string(params.size()) +
+                            " were supplied",
+                        SQLITE_MISMATCH);
+  }
 
   for (std::size_t i = 0; i < params.size(); ++i) {
     bind_value(stmt.get(), static_cast<int>(i) + 1, params[i]);

@@ -76,6 +76,7 @@ add_executable(dbexplorer_tests
   tests/test_sql_statements.cpp
   tests/test_table_data_service.cpp
   tests/test_transaction.cpp
+  tests/test_sqlite_boundary.cpp
   tests/test_row_identity.cpp
   tests/test_text_buffer.cpp
   ${CATCH2_AMALGAMATED_DIR}/catch_amalgamated.cpp

@@ -1,33 +1,101 @@
 #include "dbexplorer/database/database_error.hpp"
 
-#include <unordered_map>
+#include <sqlite3.h>
+
+#include <array>
+#include <string>
 
 namespace dbexplorer::database {
+
+namespace {
+
+// SQLite result codes, listed with the names the UI reports. The extended
+// codes come first so a lookup can prefer the precise diagnosis.
+// Both tables are plain name tables so a lookup never has to guess the size.
+using NameTable = std::pair<int, const char*>;
+constexpr std::array<NameTable, 23> kExtendedNames = {{
+    {SQLITE_CONSTRAINT_CHECK, "SQLITE_CONSTRAINT_CHECK"},
+    {SQLITE_CONSTRAINT_COMMITHOOK, "SQLITE_CONSTRAINT_COMMITHOOK"},
+    {SQLITE_CONSTRAINT_FOREIGNKEY, "SQLITE_CONSTRAINT_FOREIGNKEY"},
+    {SQLITE_CONSTRAINT_FUNCTION, "SQLITE_CONSTRAINT_FUNCTION"},
+    {SQLITE_CONSTRAINT_NOTNULL, "SQLITE_CONSTRAINT_NOTNULL"},
+    {SQLITE_CONSTRAINT_PRIMARYKEY, "SQLITE_CONSTRAINT_PRIMARYKEY"},
+    {SQLITE_CONSTRAINT_TRIGGER, "SQLITE_CONSTRAINT_TRIGGER"},
+    {SQLITE_CONSTRAINT_UNIQUE, "SQLITE_CONSTRAINT_UNIQUE"},
+    {SQLITE_CONSTRAINT_VTAB, "SQLITE_CONSTRAINT_VTAB"},
+    {SQLITE_CONSTRAINT_ROWID, "SQLITE_CONSTRAINT_ROWID"},
+    {SQLITE_IOERR_READ, "SQLITE_IOERR_READ"},
+    {SQLITE_IOERR_SHORT_READ, "SQLITE_IOERR_SHORT_READ"},
+    {SQLITE_IOERR_WRITE, "SQLITE_IOERR_WRITE"},
+    {SQLITE_IOERR_FSYNC, "SQLITE_IOERR_FSYNC"},
+    {SQLITE_IOERR_LOCK, "SQLITE_IOERR_LOCK"},
+    {SQLITE_BUSY_RECOVERY, "SQLITE_BUSY_RECOVERY"},
+    {SQLITE_BUSY_SNAPSHOT, "SQLITE_BUSY_SNAPSHOT"},
+    {SQLITE_LOCKED_SHAREDCACHE, "SQLITE_LOCKED_SHAREDCACHE"},
+    {SQLITE_CANTOPEN_ISDIR, "SQLITE_CANTOPEN_ISDIR"},
+    {SQLITE_CANTOPEN_FULLPATH, "SQLITE_CANTOPEN_FULLPATH"},
+    {SQLITE_READONLY_DBMOVED, "SQLITE_READONLY_DBMOVED"},
+    {SQLITE_READONLY_DIRECTORY, "SQLITE_READONLY_DIRECTORY"},
+    {SQLITE_CORRUPT_VTAB, "SQLITE_CORRUPT_VTAB"},
+}};
+
+constexpr std::array<NameTable, 22> kPrimaryNames = {{
+    {SQLITE_ERROR, "SQLITE_ERROR"},
+    {SQLITE_INTERNAL, "SQLITE_INTERNAL"},
+    {SQLITE_PERM, "SQLITE_PERM"},
+    {SQLITE_ABORT, "SQLITE_ABORT"},
+    {SQLITE_BUSY, "SQLITE_BUSY"},
+    {SQLITE_LOCKED, "SQLITE_LOCKED"},
+    {SQLITE_NOMEM, "SQLITE_NOMEM"},
+    {SQLITE_READONLY, "SQLITE_READONLY"},
+    {SQLITE_INTERRUPT, "SQLITE_INTERRUPT"},
+    {SQLITE_IOERR, "SQLITE_IOERR"},
+    {SQLITE_CORRUPT, "SQLITE_CORRUPT"},
+    {SQLITE_NOTFOUND, "SQLITE_NOTFOUND"},
+    {SQLITE_FULL, "SQLITE_FULL"},
+    {SQLITE_CANTOPEN, "SQLITE_CANTOPEN"},
+    {SQLITE_PROTOCOL, "SQLITE_PROTOCOL"},
+    {SQLITE_EMPTY, "SQLITE_EMPTY"},
+    {SQLITE_SCHEMA, "SQLITE_SCHEMA"},
+    {SQLITE_TOOBIG, "SQLITE_TOOBIG"},
+    {SQLITE_CONSTRAINT, "SQLITE_CONSTRAINT"},
+    {SQLITE_MISMATCH, "SQLITE_MISMATCH"},
+    {SQLITE_MISUSE, "SQLITE_MISUSE"},
+    {SQLITE_ROW, "SQLITE_ROW"},
+}};
+
+template <std::size_t N>
+const char* lookup(const std::array<NameTable, N>& table, int code) {
+  for (const auto& entry : table) {
+    if (entry.first == code) return entry.second;
+  }
+  return nullptr;
+}
+
+}  // namespace
 
 DatabaseError::DatabaseError(std::string message, int error_code)
     : std::runtime_error(message), error_code_(error_code) {}
 
+int DatabaseError::primary_code() const noexcept { return error_code_ & 0xFF; }
+
 std::string DatabaseError::name_for(int error_code) {
-  // The subset of result codes the UI mentions explicitly; anything else is
-  // reported as "SQLITE_ERROR" style generic text below.
-  static const std::unordered_map<int, const char*> kNames = {
-      {1, "SQLITE_ERROR"},        {3, "SQLITE_MISUSE"},
-      {5, "SQLITE_NOMEM"},        {6, "SQLITE_INTERRUPT"},
-      {8, "SQLITE_READONLY"},     {9, "SQLITE_IOERR"},
-      {11, "SQLITE_CORRUPT"},     {12, "SQLITE_NOTFOUND"},
-      {14, "SQLITE_FULL"},        {17, "SQLITE_CANTOPEN"},
-      {18, "SQLITE_PROTOCOL"},    {19, "SQLITE_BUSY"},
-      {20, "SQLITE_LOCKED"},      {21, "SQLITE_TOOBIG"},
-      {25, "SQLITE_CONSTRAINT"},  {26, "SQLITE_MISMATCH"},
-      {772, "SQLITE_CONSTRAINT_UNIQUE"},
-      {1562, "SQLITE_CONSTRAINT_PRIMARYKEY"},
-      {1819, "SQLITE_CONSTRAINT_FOREIGNKEY"},
-      {1965, "SQLITE_CONSTRAINT_NOTNULL"},
-  };
-  if (const auto it = kNames.find(error_code & 0xFF); it != kNames.end()) {
-    return it->second;
+  // Prefer the exact extended code: SQLITE_CONSTRAINT_FOREIGNKEY and friends
+  // carry information the primary code alone does not.
+  if (const char* extended = lookup(kExtendedNames, error_code)) return extended;
+
+  const int primary = error_code & 0xFF;
+  const char* name = lookup(kPrimaryNames, primary);
+  if (name == nullptr) {
+    // Unknown code: keep the numeric value visible instead of pretending it is
+    // a plain SQLITE_ERROR.
+    return "SQLITE_CODE_" + std::to_string(error_code);
   }
-  return "SQLITE_ERROR";
+  if (error_code != primary) {
+    // Report the actual code that was seen, not just its primary fallback.
+    return std::string{name} + " (extended " + std::to_string(error_code) + ")";
+  }
+  return name;
 }
 
 }  // namespace dbexplorer::database

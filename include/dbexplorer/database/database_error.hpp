@@ -15,7 +15,11 @@ class DatabaseError : public std::runtime_error {
   // Backend specific error code (SQLite extended result code).
   int error_code() const noexcept { return error_code_; }
 
-  // Short human readable name for a SQLite result code.
+  // Primary result code with the extension bits removed.
+  [[nodiscard]] int primary_code() const noexcept;
+
+  // Short human readable name for a SQLite result code. The extended code is
+  // looked up first; unknown codes stay visible as SQLITE_CODE_<n>.
   [[nodiscard]] static std::string name_for(int error_code);
 
  private:
