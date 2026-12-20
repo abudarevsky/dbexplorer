@@ -54,14 +54,6 @@ std::string fit_text(const std::string& text, std::size_t width, bool align_righ
   return out;
 }
 
-// Removes the last UTF-8 character before `position`.
-void erase_at(std::string& text, std::size_t position) {
-  if (position == 0 || position > text.size()) return;
-  std::size_t start = position - 1;
-  while (start > 0 && (static_cast<unsigned char>(text[start]) & 0xC0) == 0x80) --start;
-  text.erase(start, position - start);
-}
-
 std::string object_glyph(models::ObjectKind kind) {
   switch (kind) {
     case models::ObjectKind::Table:
@@ -143,8 +135,14 @@ App::App(std::filesystem::path database_path, bool read_only) : read_only_(read_
 
 App::~App() {
   // A transaction left open by an unexpected exit would hold a write lock;
-  // roll it back explicitly instead of relying on process teardown.
-  if (editor_ != nullptr && editor_->in_transaction()) editor_->rollback();
+  // roll it back explicitly instead of relying on process teardown. Cleanup
+  // must not throw: an exception escaping a destructor is a termination.
+  if (editor_ != nullptr) {
+    try {
+      editor_->discard_pending();
+    } catch (...) {
+    }
+  }
 }
 
 // --- state helpers ---------------------------------------------------------
@@ -215,7 +213,11 @@ void App::select_object(std::size_t index) {
   schema_scroll_ = 0;
   const auto& object = objects_[static_cast<std::size_t>(selected_object_)];
   if (object.kind == models::ObjectKind::Table || object.kind == models::ObjectKind::View) {
-    row_identity_ = editor_->row_identity_column(object.name);
+    row_identity_ = editor_->row_identity(object.name);
+    if (!row_identity_.has_value()) {
+      set_status(object.name + " has no addressable primary key: rows can only be " +
+                 "read or appended, not edited or deleted");
+    }
     object_definition_.clear();
     reload_page();
   } else {
@@ -273,8 +275,17 @@ void App::load_schema() {
   }
 }
 
+bool App::grid_transaction_blocks(const char* operation) {
+  if (editor_ == nullptr || !editor_->in_transaction()) return false;
+  set_status(std::string{operation} + " is blocked: a grid edit transaction is open (" +
+             std::to_string(editor_->pending_count()) +
+             " unsaved change(s)). Press Ctrl+S to save it or Ctrl+Z to discard it first.");
+  return true;
+}
+
 void App::execute_query() {
-  const auto outcome = query_service_->run(sql_buffer_);
+  if (grid_transaction_blocks("Running SQL")) return;
+  const auto outcome = query_service_->run(sql_buffer_.text());
   query_statement_count_ = outcome.statement_count;
   query_changes_ = outcome.changes;
   query_elapsed_ms_ = outcome.elapsed_milliseconds;
@@ -286,7 +297,7 @@ void App::execute_query() {
     set_status("Query failed: " + explain(query_errors_.front()));
     return;
   }
-  history_->append(sql_buffer_);
+  history_->append(sql_buffer_.text());
   set_status(query_result_.total_rows > 0
                  ? std::to_string(query_result_.total_rows) + " rows in " +
                        format_milliseconds(outcome.elapsed_milliseconds) + " ms"
@@ -375,7 +386,7 @@ void App::cycle_sort() {
 }
 
 void App::apply_filter() {
-  filter_applied_ = filter_draft_;
+  filter_applied_ = filter_buffer_.text();
   current_page_ = 0;
   selected_row_ = 0;
   overlay_ = Overlay::None;
@@ -384,72 +395,43 @@ void App::apply_filter() {
 
 // --- SQL editor cursor -----------------------------------------------------
 
-std::size_t App::cursor_line() const {
-  return static_cast<std::size_t>(
-      std::count(sql_buffer_.begin(), sql_buffer_.begin() +
-                                        static_cast<std::ptrdiff_t>(sql_cursor_), '\n'));
-}
+std::size_t App::cursor_line() const { return sql_buffer_.line(); }
 
-std::size_t App::cursor_column() const {
-  const std::size_t line = cursor_line();
-  const std::size_t line_start = sql_buffer_.find_last_of('\n', line == 0 ? 0 : line - 1);
-  const std::size_t from = line == 0 ? 0 : line_start + 1;
-  return sql_cursor_ - from;
-}
+// Character column of the cursor, counted in characters and not bytes so that
+// multibyte text renders and moves consistently.
+std::size_t App::cursor_column() const { return sql_buffer_.column(); }
 
 void App::move_cursor(int delta) {
-  const long next = static_cast<long>(sql_cursor_) + delta;
-  sql_cursor_ = static_cast<std::size_t>(std::clamp<long>(next, 0,
-                                                           static_cast<long>(sql_buffer_.size())));
-}
-
-void App::move_cursor_line(int delta) {
-  const auto lines = split_lines(sql_buffer_);
-  const long line = static_cast<long>(cursor_line()) + delta;
-  const long target = std::clamp(line, 0L, static_cast<long>(lines.size()) - 1);
-  std::size_t offset = 0;
-  for (std::size_t i = 0; i < lines.size(); ++i) {
-    if (static_cast<long>(i) == target) break;
-    offset += lines[i].size() + 1;  // + newline
+  if (delta > 0) {
+    for (int i = 0; i < delta; ++i) sql_buffer_.move_right();
+  } else {
+    for (int i = 0; i > delta; --i) sql_buffer_.move_left();
   }
-  // Stay inside the target line.
-  const std::size_t column = std::min(cursor_column(), lines[static_cast<std::size_t>(target)].size());
-  sql_cursor_ = std::min(offset + column, sql_buffer_.size());
 }
 
-void App::insert_at_cursor(std::string text) {
-  sql_buffer_.insert(sql_cursor_, text);
-  sql_cursor_ += text.size();
-}
+void App::move_cursor_line(int delta) { sql_buffer_.move_line(delta); }
 
-void App::erase_at_cursor() {
-  if (sql_cursor_ == 0) return;
-  erase_at(sql_buffer_, sql_cursor_);
-  move_cursor(-1);
+void App::insert_at_cursor(std::string text) { sql_buffer_.insert(text); }
+
+void App::erase_at_cursor() { sql_buffer_.erase_backward(); }
+
+std::vector<std::string> App::page_columns() const {
+  std::vector<std::string> names;
+  names.reserve(page_.columns.size());
+  for (const auto& column : page_.columns) names.push_back(column.name);
+  return names;
 }
 
 void App::load_history_entry(std::size_t index) {
   const auto& entries = history_->entries();
   if (index >= entries.size()) return;
-  sql_buffer_ = entries[index].sql;
-  sql_cursor_ = sql_buffer_.size();
+  sql_buffer_.set(entries[index].sql);
   overlay_ = Overlay::None;
   set_status("Loaded from history");
 }
 
 
 // --- data editing ----------------------------------------------------------
-
-namespace {
-// Position of `column` inside the current result columns; 0 when it is missing
-// (the identity column is always part of the page in practice).
-std::size_t identity_index_of(const services::PageResult& page, const std::string& column) {
-  for (std::size_t i = 0; i < page.columns.size(); ++i) {
-    if (page.columns[i].name == column) return i;
-  }
-  return 0;
-}
-}  // namespace
 
 std::string App::current_table() const {
   if (!has_selection()) return {};
@@ -502,13 +484,17 @@ void App::edit_selected_cell() {
     return;
   }
   if (!row_identity_.has_value()) {
-    set_status("Table has no primary key: cells cannot be edited safely");
+    set_status("Table has no addressable primary key: cells cannot be edited safely");
     return;
   }
   if (selected_row_ < 0 || selected_row_ >= static_cast<int>(page_.rows.size())) return;
   const auto& row = page_.row(static_cast<std::size_t>(selected_row_));
   if (selected_column_ < 0 ||
-      static_cast<std::size_t>(selected_column_) >= row.size()) return;
+      static_cast<std::size_t>(selected_column_) >= page_.columns.size()) return;
+  if (!editor_->identity_values_for_row(*row_identity_, page_columns(), row).has_value()) {
+    set_status("Row cannot be edited: a key column is missing or NULL in this row");
+    return;
+  }
 
   const std::string column = page_.columns[static_cast<std::size_t>(selected_column_)].name;
   const auto value = row[static_cast<std::size_t>(selected_column_)];
@@ -527,6 +513,7 @@ void App::insert_row() {
     return;
   }
   const auto table = current_table();
+  const std::size_t previous_pending = editor_->pending_count();
   std::vector<database::SqlValue> values(page_.columns.size());
   try {
     editor_->insert_row(table, values);
@@ -534,8 +521,12 @@ void App::insert_row() {
     selected_row_ = static_cast<int>(page_.rows.size()) - 1;
     set_status("New row added - press F4 to fill in the cells, Ctrl+S to commit");
   } catch (const database::DatabaseError& error) {
-    editor_->rollback();
-    set_status(std::string{"Insert failed: "} + explain(error.what()));
+    // The failed insert is undone by its own savepoint; the edits that were
+    // already pending stay pending.
+    set_status(std::string{"Insert failed: "} + explain(error.what()) +
+               (editor_->pending_count() > previous_pending
+                    ? std::string{}
+                    : " (earlier pending changes are untouched)"));
   }
 }
 
@@ -546,13 +537,18 @@ void App::delete_selected_row() {
   }
   if (!editing_allowed()) return;
   if (!row_identity_.has_value()) {
-    set_status("Table has no primary key: rows cannot be deleted safely");
+    set_status("Table has no addressable primary key: rows cannot be deleted safely");
     return;
   }
-  if (page_.rows.empty()) return;
+  if (selected_row_ < 0 || selected_row_ >= static_cast<int>(page_.rows.size())) return;
   const auto& row = page_.row(static_cast<std::size_t>(selected_row_));
-  const std::size_t index = page_.columns.size() - 1;
-  if (index >= row.size()) return;
+  const auto keys = editor_->identity_values_for_row(*row_identity_, page_columns(), row);
+  if (!keys.has_value()) {
+    set_status("Row cannot be deleted: a key column is missing or NULL in this row");
+    return;
+  }
+  pending_identity_ = row_identity_;
+  pending_delete_keys_ = *keys;
 
   std::string label = "row #" + std::to_string(selected_row_ + 1);
   for (std::size_t column = 0; column < std::min<std::size_t>(row.size(), 3); ++column) {
@@ -565,6 +561,14 @@ void App::delete_selected_row() {
 void App::commit_changes() {
   if (read_only_) {
     set_status("Database is open read-only");
+    return;
+  }
+  if (!editor_->in_transaction()) {
+    // The connection may still hold a transaction opened by another feature.
+    set_status(database_->in_transaction()
+                   ? "A transaction is open on this connection, but not owned by the "
+                     "grid editor; close it from where it was started"
+                   : "Nothing to save");
     return;
   }
   if (!editor_->has_pending_changes()) {
@@ -586,7 +590,12 @@ void App::rollback_changes() {
     set_status("Nothing to roll back");
     return;
   }
-  editor_->rollback();
+  try {
+    editor_->rollback();
+  } catch (const database::DatabaseError& error) {
+    set_status(std::string{"Rollback failed: "} + explain(error.what()));
+    return;
+  }
   reload_page();
   set_status("Changes rolled back");
 }
@@ -598,13 +607,34 @@ void App::request_exit() {
                 ConfirmAction::QuitWithPendingChanges);
     return;
   }
-  exit_requested_ = true;
+  exit_confirmed_ = true;
+}
+
+// The screen is left only when the exit was actually accepted, so a failed
+// commit keeps the session (and its unsaved work) alive.
+void App::maybe_exit(ftxui::App& screen) {
+  if (!exit_confirmed_) return;
+  exit_confirmed_ = false;
+  if (editor_ != nullptr) {
+    // Pending work is settled by the confirmation flow before this point, so an
+    // empty transaction is the only thing left: release it so the write lock
+    // goes away immediately instead of waiting for the destructor.
+    if (editor_->in_transaction() && !editor_->has_pending_changes()) {
+      editor_->discard_pending();
+    }
+    if (editor_->has_pending_changes()) {
+      exit_confirmed_ = false;
+      set_status("Quit cancelled: unsaved changes are still pending");
+      return;
+    }
+  }
+  screen.Exit();
 }
 
 void App::open_prompt(PromptMode mode, std::string label, std::string initial) {
   prompt_mode_ = mode;
   prompt_label_ = std::move(label);
-  prompt_draft_ = std::move(initial);
+  prompt_buffer_.set(std::move(initial));
   overlay_ = Overlay::Prompt;
 }
 
@@ -653,7 +683,14 @@ void App::import_csv(const std::filesystem::path& source) {
     set_status("No table selected");
     return;
   }
-  const auto result = export_service_->csv_to_table(current_table(), source);
+  if (grid_transaction_blocks("Importing a CSV file")) return;
+  dbexplorer::services::TransferResult result;
+  try {
+    result = export_service_->csv_to_table(current_table(), source);
+  } catch (const database::DatabaseError& error) {
+    set_status(std::string{"Import failed: "} + explain(error.what()));
+    return;
+  }
   if (result.warnings.empty()) {
     reload_page();
     set_status("Imported " + std::to_string(result.rows) + " row(s)");
@@ -666,30 +703,35 @@ void App::import_csv(const std::filesystem::path& source) {
 
 void App::submit_prompt() {
   const PromptMode mode = prompt_mode_;
-  const std::string text = prompt_draft_;
+  const std::string text = prompt_buffer_.text();
   overlay_ = Overlay::None;
   prompt_mode_ = PromptMode::None;
 
   switch (mode) {
     case PromptMode::Filter:
-      filter_draft_ = text;
+      filter_buffer_.set(text);
       apply_filter();
       return;
     case PromptMode::EditCell: {
       if (!row_identity_.has_value() || selected_row_ < 0) return;
-      const auto& row = page_.row(static_cast<std::size_t>(selected_row_));
+      if (selected_row_ >= static_cast<int>(page_.rows.size())) return;
       if (selected_column_ < 0 ||
-          static_cast<std::size_t>(selected_column_) >= row.size()) return;
+          static_cast<std::size_t>(selected_column_) >= page_.columns.size()) return;
+      const auto& row = page_.row(static_cast<std::size_t>(selected_row_));
+      const auto keys = editor_->identity_values_for_row(*row_identity_, page_columns(), row);
+      if (!keys.has_value()) {
+        set_status("Row cannot be edited: a key column is missing or NULL in this row");
+        return;
+      }
       const std::string column = page_.columns[static_cast<std::size_t>(selected_column_)].name;
-      const auto identity = row_identity_.value_or(std::string{});
-      const std::size_t identity_index = identity_index_of(page_, identity);
       database::SqlValue value = text.empty() ? database::SqlValue{}
                                               : database::SqlValue{text};
       try {
-        editor_->update_value(current_table(), identity, row[identity_index], column, value);
+        editor_->update_value(current_table(), *row_identity_, *keys, column, value);
         reload_page();
         set_status("Cell updated - Ctrl+S to commit, Ctrl+Z to discard");
       } catch (const database::DatabaseError& error) {
+        // Only this edit was undone; the pending edits from before survive.
         set_status(std::string{"Update failed: "} + explain(error.what()));
       }
       return;
@@ -726,13 +768,12 @@ void App::submit_confirm(bool accept) {
     case ConfirmAction::DeleteRow:
       if (accept) {
         // The row to delete was captured when the dialog was opened.
-        if (!row_identity_.has_value() || page_.rows.empty() || selected_row_ < 0) return;
-        const auto& row = page_.row(static_cast<std::size_t>(selected_row_));
-        const std::size_t identity_index =
-            identity_index_of(page_, row_identity_.value_or(std::string{}));
+        if (!pending_identity_.has_value() || pending_delete_keys_.empty()) {
+          set_status("Nothing selected to delete");
+          return;
+        }
         try {
-          editor_->delete_row(current_table(), row_identity_.value_or(std::string{}),
-                              row[identity_index]);
+          editor_->delete_row(current_table(), *pending_identity_, pending_delete_keys_);
           selected_row_ = std::clamp(selected_row_, 0,
                                      std::max<int>(0, static_cast<int>(page_.rows.size()) - 2));
           reload_page();
@@ -740,15 +781,31 @@ void App::submit_confirm(bool accept) {
         } catch (const database::DatabaseError& error) {
           set_status(std::string{"Delete failed: "} + explain(error.what()));
         }
+        pending_identity_.reset();
+        pending_delete_keys_.clear();
       }
       return;
     case ConfirmAction::RollbackChanges:
       if (accept) rollback_changes();
       return;
     case ConfirmAction::QuitWithPendingChanges:
-      if (accept) commit_changes();
-      else rollback_changes();
-      exit_requested_ = true;
+      if (accept) {
+        commit_changes();
+        // Only a successful save (or an already clean editor) may exit; a
+        // deferred foreign key or a locked database keeps the session open.
+        if (editor_->has_pending_changes()) {
+          set_status("Quit cancelled: the save did not complete");
+          return;
+        }
+        exit_confirmed_ = true;
+      } else {
+        rollback_changes();
+        if (editor_->in_transaction()) {
+          set_status("Quit cancelled: the changes could not be discarded");
+          return;
+        }
+        exit_confirmed_ = true;
+      }
       return;
   }
 }
@@ -1031,7 +1088,7 @@ ftxui::Element App::render_browser() const {
 
 ftxui::Element App::render_editor() const {
   // --- editor pane ---------------------------------------------------------
-  const auto lines = split_lines(sql_buffer_);
+  const auto lines = split_lines(sql_buffer_.text());
   const std::size_t cursor_line_index = cursor_line();
   const std::size_t cursor_column_index = cursor_column();
 
@@ -1047,12 +1104,27 @@ ftxui::Element App::render_editor() const {
     Element line;
     if (i == cursor_line_index) {
       const std::string text = lines[i];
-      const std::size_t column = std::min(cursor_column_index, text.size());
+      // The cursor column counts characters; convert it to a byte offset that
+      // lands on a UTF-8 boundary so multibyte text is not cut in half.
+      std::size_t byte_offset = 0;
+      std::size_t counted = 0;
+      while (counted < cursor_column_index && byte_offset < text.size()) {
+        const unsigned char lead = static_cast<unsigned char>(text[byte_offset]);
+        std::size_t sequence = 1;
+        if ((lead & 0xE0) == 0xC0) sequence = 2;
+        else if ((lead & 0xF0) == 0xE0) sequence = 3;
+        else if ((lead & 0xF8) == 0xF0) sequence = 4;
+        if (byte_offset + sequence > text.size()) break;
+        byte_offset += sequence;
+        ++counted;
+      }
+      const std::size_t column = byte_offset;
+      const std::size_t character_end = std::min(column + 4, text.size());
       Element before = ftxui::text(text.substr(0, column));
-      Element cursor_cell = text.empty() || column >= text.size()
+      Element cursor_cell = column >= text.size()
                                 ? ftxui::text(" ")
-                                : ftxui::text(text.substr(column, 1));
-      Element after = ftxui::text(text.substr(std::min(column + 1, text.size())));
+                                : ftxui::text(text.substr(column, character_end - column));
+      Element after = ftxui::text(text.substr(character_end));
       line = ftxui::hbox({before, cursor_cell | ftxui::bgcolor(ftxui::Color::Cyan) | ftxui::bold,
                           after});
     } else {
@@ -1288,7 +1360,7 @@ ftxui::Element App::render_prompt() const {
   return ftxui::hbox({
              ftxui::text(" " + prompt_label_ + ": ") | ftxui::bold |
                  ftxui::color(ftxui::Color::Yellow),
-             ftxui::text(prompt_draft_) | ftxui::bold,
+             ftxui::text(prompt_buffer_.text()) | ftxui::bold,
              ftxui::filler(),
              ftxui::text(" Enter apply | Esc cancel ") | ftxui::dim,
          }) |
@@ -1332,7 +1404,7 @@ ftxui::Element App::render_export_menu() const {
 ftxui::Element App::render_filter_prompt() const {
   return ftxui::hbox({
              ftxui::text(" Filter: ") | ftxui::bold | ftxui::color(ftxui::Color::Yellow),
-             ftxui::text(filter_draft_) | ftxui::bold,
+             ftxui::text(filter_buffer_.text()) | ftxui::bold,
              ftxui::filler(),
              ftxui::text(" Enter apply | Esc cancel ") | ftxui::dim,
          }) |
@@ -1356,7 +1428,7 @@ ftxui::Element App::render_status_bar() const {
 
 bool App::handle_filter_event(const ftxui::Event& event) {
   if (event == ftxui::Event::Escape) {
-    filter_draft_ = filter_applied_;
+    filter_buffer_.set(filter_applied_);
     overlay_ = Overlay::None;
     return true;
   }
@@ -1365,12 +1437,25 @@ bool App::handle_filter_event(const ftxui::Event& event) {
     return true;
   }
   if (event == ftxui::Event::Backspace) {
-    erase_at(sql_buffer_, sql_buffer_.size());  // no-op guard, never reached
-    erase_at(filter_draft_, filter_draft_.size());
+    // Only the filter buffer is edited: the SQL editor keeps its own text and
+    // its own cursor.
+    filter_buffer_.erase_backward();
+    return true;
+  }
+  if (event == ftxui::Event::Delete) {
+    filter_buffer_.erase_forward();
+    return true;
+  }
+  if (event == ftxui::Event::ArrowLeft) {
+    filter_buffer_.move_left();
+    return true;
+  }
+  if (event == ftxui::Event::ArrowRight) {
+    filter_buffer_.move_right();
     return true;
   }
   if (event.is_character()) {
-    filter_draft_ += event.input();
+    filter_buffer_.insert(event.input());
     return true;
   }
   return true;  // swallow everything else while the prompt is open
@@ -1387,11 +1472,23 @@ bool App::handle_prompt_event(const ftxui::Event& event) {
     return true;
   }
   if (event == ftxui::Event::Backspace) {
-    erase_at(prompt_draft_, prompt_draft_.size());
+    prompt_buffer_.erase_backward();
+    return true;
+  }
+  if (event == ftxui::Event::Delete) {
+    prompt_buffer_.erase_forward();
+    return true;
+  }
+  if (event == ftxui::Event::ArrowLeft) {
+    prompt_buffer_.move_left();
+    return true;
+  }
+  if (event == ftxui::Event::ArrowRight) {
+    prompt_buffer_.move_right();
     return true;
   }
   if (event.is_character()) {
-    prompt_draft_ += event.input();
+    prompt_buffer_.insert(event.input());
     return true;
   }
   return true;
@@ -1400,7 +1497,10 @@ bool App::handle_prompt_event(const ftxui::Event& event) {
 bool App::handle_confirm_event(const ftxui::Event& event) {
   if (event == ftxui::Event::Escape) {
     overlay_ = Overlay::None;
-    if (confirm_action_ == ConfirmAction::QuitWithPendingChanges) exit_requested_ = false;
+    // Escape always cancels the quit; nothing is committed or discarded.
+    if (confirm_action_ == ConfirmAction::QuitWithPendingChanges) {
+      set_status("Quit cancelled");
+    }
     return true;
   }
   if (event.is_character() && (event.input() == "y" || event.input() == "Y")) {
@@ -1488,7 +1588,7 @@ bool App::handle_editor_event(const ftxui::Event& event) {
   }
   if (event == ftxui::Event::CtrlT) {
     // EXPLAIN QUERY PLAN for the first statement of the buffer.
-    const auto statements = services::split_sql_statements(sql_buffer_);
+    const auto statements = services::split_sql_statements(sql_buffer_.text());
     if (statements.empty()) {
       set_status("Nothing to explain");
       return true;
@@ -1524,9 +1624,7 @@ bool App::handle_editor_event(const ftxui::Event& event) {
     return true;
   }
   if (event == ftxui::Event::Delete) {
-    if (sql_cursor_ < sql_buffer_.size()) {
-      erase_at(sql_buffer_, sql_cursor_ + 1);
-    }
+    sql_buffer_.erase_forward();
     return true;
   }
   if (event == ftxui::Event::Return) {
@@ -1554,11 +1652,11 @@ bool App::handle_editor_event(const ftxui::Event& event) {
     return true;
   }
   if (event == ftxui::Event::Home) {
-    sql_cursor_ = 0;
+    sql_buffer_.move_home();
     return true;
   }
   if (event == ftxui::Event::End) {
-    sql_cursor_ = sql_buffer_.size();
+    sql_buffer_.move_end();
     return true;
   }
   if (event.is_character()) {
@@ -1721,9 +1819,22 @@ bool App::handle_browser_event(const ftxui::Event& event) {
 }
 
 bool App::handle_event(const ftxui::Event& event, ftxui::App& screen) {
+  dispatch_event(event);
+  // A single exit check for every event: the confirmation dialog decides inside
+  // `dispatch_event`, so it needs the same check as the quit keys.
+  maybe_exit(screen);
+  return true;
+}
+
+bool App::dispatch_event(const ftxui::Event& event) {
   if (event == ftxui::Event::F10) {
     request_exit();
-    if (exit_requested_) screen.Exit();
+    return true;
+  }
+  // Ctrl+C (delivered as a custom event while the terminal is in raw mode)
+  // follows the same guarded path as the quit key.
+  if (event == ftxui::Event::Custom && event.input() == "\x03") {
+    request_exit();
     return true;
   }
   if (event == ftxui::Event::F1) {
@@ -1750,7 +1861,7 @@ bool App::handle_event(const ftxui::Event& event, ftxui::App& screen) {
   }
 
   if (event == ftxui::Event::CtrlF) {
-    filter_draft_ = filter_applied_;
+    filter_buffer_.set(filter_applied_);
     overlay_ = Overlay::Filter;
     return true;
   }
@@ -1793,7 +1904,6 @@ bool App::handle_event(const ftxui::Event& event, ftxui::App& screen) {
   if (event == ftxui::Event::q && active_panel_ == Panel::Structure &&
       view_ == View::Browser) {
     request_exit();
-    if (exit_requested_) screen.Exit();
     return true;
   }
 

@@ -30,6 +30,11 @@ class SchemaService {
   [[nodiscard]] std::vector<models::TriggerInfo> list_triggers_for(
       const std::string& table) const;
 
+  // True when the table has a UNIQUE index covering exactly `columns` (same
+  // order, same count). Used to decide whether a key can identify one row.
+  [[nodiscard]] bool has_unique_index_on(const std::string& table,
+                                         const std::vector<std::string>& columns) const;
+
   // Exact row count for a table or view.
   [[nodiscard]] long long count_rows(const std::string& name) const;
 

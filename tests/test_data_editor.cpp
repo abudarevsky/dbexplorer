@@ -1,4 +1,5 @@
 #include <filesystem>
+#include <vector>
 
 #include "catch_amalgamated.hpp"
 
@@ -25,7 +26,10 @@ TEST_CASE("Inserted rows become visible after commit", "[editor]") {
   dbexplorer::services::SchemaService schema{*database};
   dbexplorer::services::DataEditor editor{*database, schema};
 
-  editor.insert_row("t", {dbexplorer::database::SqlValue{}, dbexplorer::database::SqlValue{"Ada"}});
+  // Values are aligned with the full column list: a partial list is rejected
+  // instead of silently dropping data.
+  editor.insert_row("t", {dbexplorer::database::SqlValue{}, dbexplorer::database::SqlValue{"Ada"},
+                          dbexplorer::database::SqlValue{}});
   REQUIRE(editor.in_transaction());
   REQUIRE(editor.has_pending_changes());
 
@@ -45,7 +49,8 @@ TEST_CASE("Rollback discards pending edits", "[editor]") {
   dbexplorer::services::SchemaService schema{*database};
   dbexplorer::services::DataEditor editor{*database, schema};
 
-  editor.insert_row("t", {dbexplorer::database::SqlValue{}, dbexplorer::database::SqlValue{"ghost"}});
+  editor.insert_row("t", {dbexplorer::database::SqlValue{}, dbexplorer::database::SqlValue{"ghost"},
+                          dbexplorer::database::SqlValue{}});
   editor.rollback();
 
   REQUIRE(database->execute("SELECT COUNT(*) FROM t").row(0)[0].as_integer().value_or(-1) == 0);
@@ -61,8 +66,10 @@ TEST_CASE("Cell updates target a single row by primary key", "[editor]") {
   dbexplorer::services::SchemaService schema{*database};
   dbexplorer::services::DataEditor editor{*database, schema};
 
-  REQUIRE(editor.row_identity_column("t").value_or("") == "id");
-  editor.update_value("t", "id", dbexplorer::database::SqlValue{2LL}, "name",
+  const auto identity = editor.row_identity("t");
+  REQUIRE(identity.has_value());
+  REQUIRE(identity->columns == std::vector<std::string>{"id"});
+  editor.update_value("t", *identity, {dbexplorer::database::SqlValue{2LL}}, "name",
                       dbexplorer::database::SqlValue{"changed"});
   editor.commit();
 
@@ -80,8 +87,10 @@ TEST_CASE("Updating a missing row is reported, not ignored", "[editor]") {
   dbexplorer::services::SchemaService schema{*database};
   dbexplorer::services::DataEditor editor{*database, schema};
 
-  REQUIRE_THROWS_AS(editor.update_value("t", "id", dbexplorer::database::SqlValue{99LL}, "name",
-                                        dbexplorer::database::SqlValue{"x"}),
+  const auto identity = editor.row_identity("t");
+  REQUIRE(identity.has_value());
+  REQUIRE_THROWS_AS(editor.update_value("t", *identity, {dbexplorer::database::SqlValue{99LL}},
+                                        "name", dbexplorer::database::SqlValue{"x"}),
                     dbexplorer::database::DatabaseError);
   editor.rollback();
   std::filesystem::remove(path);
@@ -95,7 +104,9 @@ TEST_CASE("Rows can be deleted by primary key", "[editor]") {
   dbexplorer::services::SchemaService schema{*database};
   dbexplorer::services::DataEditor editor{*database, schema};
 
-  editor.delete_row("t", "id", dbexplorer::database::SqlValue{1LL});
+  const auto identity = editor.row_identity("t");
+  REQUIRE(identity.has_value());
+  editor.delete_row("t", *identity, {dbexplorer::database::SqlValue{1LL}});
   editor.commit();
   REQUIRE(database->execute("SELECT COUNT(*) FROM t").row(0)[0].as_integer().value_or(-1) == 1);
   std::filesystem::remove(path);

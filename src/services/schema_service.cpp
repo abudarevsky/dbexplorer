@@ -1,6 +1,7 @@
 #include "dbexplorer/services/schema_service.hpp"
 
 #include <algorithm>
+#include <cctype>
 #include <sstream>
 
 #include "dbexplorer/database/database_error.hpp"
@@ -129,6 +130,14 @@ models::TableSchema SchemaService::describe_table(const std::string& name) const
     schema.sql = definition.row(0)[0].to_display_string();
   }
 
+  // `WITHOUT ROWID` appears in the CREATE statement; the PRAGMA interface has
+  // no dedicated flag for it.
+  if (!schema.sql.empty()) {
+    std::string upper = schema.sql;
+    for (char& c : upper) c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+    schema.without_rowid = upper.find("WITHOUT ROWID") != std::string::npos;
+  }
+
   return schema;
 }
 
@@ -194,6 +203,25 @@ std::vector<models::TriggerInfo> SchemaService::list_triggers_for(
     triggers.push_back(std::move(trigger));
   }
   return triggers;
+}
+
+bool SchemaService::has_unique_index_on(const std::string& table,
+                                        const std::vector<std::string>& columns) const {
+  if (columns.empty()) return false;
+  const auto listed = database_.execute("PRAGMA index_list(" + quote(table) + ")");
+  for (const auto& row : listed.rows()) {
+    if (row.size() < 3) continue;
+    if (row[2].as_integer().value_or(0) == 0) continue;  // not unique
+    const std::string index_name = row[1].to_display_string();
+    const auto indexed = database_.execute("PRAGMA index_info(" + quote(index_name) + ")");
+    std::vector<std::string> found;
+    for (const auto& column_row : indexed.rows()) {
+      if (column_row.size() < 3) continue;
+      found.push_back(column_row[2].to_display_string());
+    }
+    if (found == columns) return true;
+  }
+  return false;
 }
 
 long long SchemaService::count_rows(const std::string& name) const {

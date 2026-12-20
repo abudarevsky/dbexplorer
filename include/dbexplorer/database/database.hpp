@@ -45,7 +45,13 @@ class Database {
   // Rows affected by the last data-modifying statement.
   [[nodiscard]] long long changes() const noexcept { return changes_; }
 
-  // Transaction helpers built on top of execute().
+  // True while the connection has a transaction open. This reflects the real
+  // backend state, so a COMMIT that failed and rolled itself back is reported
+  // correctly instead of relying on a bookkeeping flag.
+  [[nodiscard]] virtual bool in_transaction() const noexcept = 0;
+
+  // Transaction helpers built on top of execute(). Prefer TransactionSession
+  // for anything user visible: it also tracks who owns the transaction.
   void begin_transaction();
   void commit_transaction();
   void rollback_transaction();

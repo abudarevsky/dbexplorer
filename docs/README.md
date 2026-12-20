@@ -18,3 +18,6 @@ renames) is described in `phase-1/notes.md`.
 The phase 1 scope document, moved out of the gitignored `specs/wip/`, is kept as
 [phase-1/spec.md](phase-1/spec.md): the original requirements list that the
 phase 1 notes are written against.
+
+`phase-6/notes.md` — safe mutations: whole-key row identity, savepoints,
+transaction ownership, UTF-8 text buffer, guarded quit.

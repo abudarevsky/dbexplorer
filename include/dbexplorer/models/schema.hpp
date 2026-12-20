@@ -64,6 +64,9 @@ struct TableSchema {
   std::vector<ColumnInfo> columns;
   std::vector<ForeignKeyInfo> foreign_keys;
   std::string sql;  // original CREATE statement, empty for internal objects
+  // True for `CREATE TABLE ... WITHOUT ROWID`: the table has no rowid alias,
+  // so rows can only be addressed through their primary key.
+  bool without_rowid = false;
   long long row_count = 0;
   bool row_count_known = false;
 };

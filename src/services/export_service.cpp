@@ -8,6 +8,7 @@
 #include <nlohmann/json.hpp>
 
 #include "dbexplorer/database/database_error.hpp"
+#include "dbexplorer/database/transaction.hpp"
 #include "dbexplorer/services/schema_service.hpp"
 
 namespace dbexplorer::services {
@@ -267,7 +268,13 @@ TransferResult ExportService::csv_to_table(const std::string& table,
   for (std::size_t i = 0; i < targets.size(); ++i) sql += i == 0 ? "?" : ", ?";
   sql += ")";
 
-  database_.begin_transaction();
+  // The import owns its transaction; a grid edit transaction that is already
+  // open makes this throw instead of joining (and later committing) someone
+  // else's work. Phase 8 replaces the row handling with an atomic, validated
+  // import, but the ownership rule applies already.
+  database::TransactionSession session{database_};
+  session.begin(database::SessionOwner::CsvImport);
+
   std::string line;
   while (std::getline(input, line)) {
     if (line.empty()) continue;
@@ -315,7 +322,7 @@ TransferResult ExportService::csv_to_table(const std::string& table,
       result.warnings.push_back("Line " + std::to_string(result.rows + 1) + ": " + error.what());
     }
   }
-  database_.commit_transaction();
+  session.commit();
   return result;
 }
 

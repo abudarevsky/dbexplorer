@@ -34,6 +34,7 @@ add_library(dbexplorer_core STATIC
   src/database/result_set.cpp
   src/database/sql_value.cpp
   src/database/sqlite_database.cpp
+  src/database/transaction.cpp
   src/services/data_editor.cpp
   src/services/database_service.cpp
   src/services/export_service.cpp
@@ -42,6 +43,7 @@ add_library(dbexplorer_core STATIC
   src/services/schema_service.cpp
   src/services/sql_statements.cpp
   src/services/table_data_service.cpp
+  src/services/text_buffer.cpp
 )
 
 target_include_directories(dbexplorer_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
@@ -73,6 +75,9 @@ add_executable(dbexplorer_tests
   tests/test_schema_service.cpp
   tests/test_sql_statements.cpp
   tests/test_table_data_service.cpp
+  tests/test_transaction.cpp
+  tests/test_row_identity.cpp
+  tests/test_text_buffer.cpp
   ${CATCH2_AMALGAMATED_DIR}/catch_amalgamated.cpp
 )
 target_include_directories(dbexplorer_tests PRIVATE ${CATCH2_AMALGAMATED_DIR})

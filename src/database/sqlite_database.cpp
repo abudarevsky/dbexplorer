@@ -226,6 +226,12 @@ ResultSet SqliteDatabase::execute(const std::string& sql,
   return ResultSet{std::move(columns), std::move(rows)};
 }
 
+bool SqliteDatabase::in_transaction() const noexcept {
+  if (handle_ == nullptr || !is_open_) return false;
+  // autocommit is off exactly while a transaction is open.
+  return sqlite3_get_autocommit(handle_.get()) == 0;
+}
+
 std::unique_ptr<Database> make_sqlite_database() {
   return std::make_unique<SqliteDatabase>();
 }

@@ -27,6 +27,8 @@ class SqliteDatabase final : public Database {
   ResultSet execute(const std::string& sql,
                     const std::vector<SqlValue>& params = {}) override;
 
+  [[nodiscard]] bool in_transaction() const noexcept override;
+
  private:
   struct HandleDeleter {
     void operator()(sqlite3* handle) const noexcept;

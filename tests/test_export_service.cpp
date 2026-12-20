@@ -4,9 +4,12 @@
 #include <nlohmann/json.hpp>
 
 #include "catch_amalgamated.hpp"
+#include "test_fixture.hpp"
 
 #include "dbexplorer/database/database.hpp"
+#include "dbexplorer/services/data_editor.hpp"
 #include "dbexplorer/services/export_service.hpp"
+#include "dbexplorer/services/schema_service.hpp"
 #include "dbexplorer/services/table_data_service.hpp"
 
 namespace {
@@ -144,4 +147,30 @@ TEST_CASE("Unknown CSV columns are reported as warnings", "[export]") {
 
   std::filesystem::remove(csv);
   std::filesystem::remove(db_path);
+}
+
+TEST_CASE("CSV import refuses to join an open grid edit transaction", "[export][import]") {
+  dbexplorer_test::TempDatabase database{"import_ownership"};
+  auto& db = database.get();
+  db.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, name TEXT)");
+  db.execute("INSERT INTO t (id, name) VALUES (1, 'keep')");
+
+  dbexplorer::services::SchemaService schema{db};
+  dbexplorer::services::DataEditor editor{db, schema};
+  editor.insert_row("t", {dbexplorer::database::SqlValue{2LL},
+                          dbexplorer::database::SqlValue{"pending"}});
+
+  const auto source = std::filesystem::temp_directory_path() / "dbexplorer_import_ownership.csv";
+  {
+    std::ofstream output(source);
+    output << "id,name\n3,imported\n";
+  }
+  dbexplorer::services::ExportService exporter{db};
+  REQUIRE_THROWS_AS(exporter.csv_to_table("t", source),
+                    dbexplorer::database::DatabaseError);
+  std::filesystem::remove(source);
+  // The pending grid edit is untouched and still pending.
+  REQUIRE(editor.has_pending_changes());
+  REQUIRE(db.execute("SELECT COUNT(*) FROM t").row(0)[0].as_integer().value_or(-1) == 2);
+  editor.discard_pending();
 }

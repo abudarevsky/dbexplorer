@@ -19,6 +19,7 @@
 #include "dbexplorer/services/schema_service.hpp"
 #include "dbexplorer/services/sql_statements.hpp"
 #include "dbexplorer/services/table_data_service.hpp"
+#include "dbexplorer/services/text_buffer.hpp"
 
 namespace ftxui {
 class App;
@@ -78,9 +79,14 @@ class App {
   void delete_selected_row();
   void commit_changes();
   void rollback_changes();
+  // Asks for confirmation when work is pending, otherwise ends the run. The
+  // screen is only exited once the pending work has actually been saved or
+  // discarded, so a failed commit keeps the session alive.
   void request_exit();
+  void maybe_exit(ftxui::App& screen);
+  [[nodiscard]] bool exit_confirmed() const noexcept { return exit_confirmed_; }
   [[nodiscard]] bool editing_allowed() const;
-  bool exit_requested_ = false;
+  bool exit_confirmed_ = false;
   bool read_only_ = false;
   [[nodiscard]] std::string current_table() const;
 
@@ -135,7 +141,11 @@ class App {
       const services::PageResult& data) const;
 
   // --- keyboard ----------------------------------------------------------
+  // Handles one key and then decides whether the run may end. Split so that
+  // every event path - including the confirmation dialog - reaches the exit
+  // check exactly once.
   bool handle_event(const ftxui::Event& event, ftxui::App& screen);
+  bool dispatch_event(const ftxui::Event& event);
   bool handle_filter_event(const ftxui::Event& event);
   bool handle_browser_event(const ftxui::Event& event);
   bool handle_schema_event(const ftxui::Event& event);
@@ -168,10 +178,13 @@ class App {
   std::optional<std::string> sort_column_;
   services::SortDirection sort_direction_ = services::SortDirection::Ascending;
   std::string filter_applied_;
-  std::string filter_draft_;
+  services::TextBuffer filter_buffer_;
 
   // SQL editor state.
   void execute_query();
+  // Refuses SQL and CSV work while the grid edit transaction is open, so that
+  // one feature can never commit or discard another one's pending edits.
+  [[nodiscard]] bool grid_transaction_blocks(const char* operation);
   void insert_at_cursor(std::string text);
   void erase_at_cursor();
   void move_cursor(int delta);
@@ -179,11 +192,12 @@ class App {
   [[nodiscard]] std::size_t cursor_line() const;
   [[nodiscard]] std::size_t cursor_column() const;
   void load_history_entry(std::size_t index);
+  // Column list of the current page, used to resolve row identities.
+  [[nodiscard]] std::vector<std::string> page_columns() const;
 
   std::unique_ptr<services::QueryService> query_service_;
   std::unique_ptr<services::QueryHistory> history_;
-  std::string sql_buffer_;
-  std::size_t sql_cursor_ = 0;
+  services::TextBuffer sql_buffer_;
   services::PageResult query_result_;
   bool query_executed_ = false;
   std::vector<std::string> query_errors_;
@@ -204,8 +218,12 @@ class App {
   int schema_line_count_ = 0;
 
   // Editing / prompt state.
-  std::optional<std::string> row_identity_;
-  std::string prompt_draft_;
+  std::optional<services::RowIdentity> row_identity_;
+  // Identity captured when a destructive dialog was opened: the dialog acts on
+  // that row even if the page is refreshed underneath it.
+  std::optional<services::RowIdentity> pending_identity_;
+  std::vector<database::SqlValue> pending_delete_keys_;
+  services::TextBuffer prompt_buffer_;
   std::string prompt_label_;
   PromptMode prompt_mode_ = PromptMode::None;
   std::string confirm_message_;
