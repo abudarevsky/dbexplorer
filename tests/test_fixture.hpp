@@ -1,17 +1,33 @@
 #pragma once
 
 #include <atomic>
+#include <chrono>
+#include <cstdint>
 #include <filesystem>
 #include <vector>
 #include <stdexcept>
+#include <fstream>
 #include <string>
 #include <memory>
+#include <unistd.h>
 #include <utility>
 
 #include "dbexplorer/database/database.hpp"
 #include "dbexplorer/database/database_error.hpp"
 
 namespace dbexplorer_test {
+
+// Unique temporary path helper: the name is unique per process and per run, so
+// two test processes can run at the same time without sharing a file.
+[[nodiscard]] inline std::filesystem::path unique_temp_path(std::string name) {
+  static std::atomic<std::size_t> counter{0};
+  const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
+  return std::filesystem::temp_directory_path() /
+         ("dbexplorer_" + std::to_string(static_cast<std::uint64_t>(::getpid())) + "_" +
+          std::to_string(static_cast<std::uint64_t>(stamp % 1000000000)) + "_" +
+          std::to_string(counter.fetch_add(1)) + "_" + std::move(name));
+}
+
 
 // RAII temporary SQLite database.
 //
@@ -21,9 +37,11 @@ namespace dbexplorer_test {
 class TempDatabase {
  public:
   explicit TempDatabase(std::string name) {
-    static std::atomic<std::size_t> counter{0};
-    path_ = std::filesystem::temp_directory_path() /
-            ("dbexplorer_" + std::to_string(counter.fetch_add(1)) + "_" + std::move(name));
+    // Unique per process *and* per run: the counter alone would let two test
+    // processes started at the same time pick the same file names. The process
+    // id plus a slice of the clock covers that, and the name keeps the test
+    // identifiable in a failure message.
+    path_ = unique_temp_path(std::move(name));
     remove_files();
     database_ = dbexplorer::database::make_sqlite_database();
     database_->open(path_);
@@ -59,6 +77,82 @@ class TempDatabase {
 
   std::filesystem::path path_;
   std::unique_ptr<dbexplorer::database::Database> database_;
+};
+
+// Removes a file (or directory) when it goes out of scope. It converts implicitly
+// to a path, so existing call sites that just pass the path around keep working
+// while the file is guaranteed to disappear afterwards.
+class FileGuard {
+ public:
+  explicit FileGuard(std::filesystem::path path) : path_(std::move(path)) {}
+  FileGuard(const FileGuard&) = delete;
+  FileGuard& operator=(const FileGuard&) = delete;
+  FileGuard(FileGuard&& other) noexcept : path_(std::move(other.path_)) {
+    other.path_.clear();
+  }
+  FileGuard& operator=(FileGuard&& other) noexcept {
+    if (this != &other) {
+      remove_now();
+      path_ = std::move(other.path_);
+      other.path_.clear();
+    }
+    return *this;
+  }
+  ~FileGuard() { remove_now(); }
+
+  [[nodiscard]] const std::filesystem::path& path() const noexcept { return path_; }
+  operator const std::filesystem::path&() const noexcept { return path_; }
+
+ private:
+  void remove_now() const {
+    if (path_.empty()) return;
+    std::error_code code;
+    std::filesystem::remove_all(path_, code);
+  }
+
+  std::filesystem::path path_;
+};
+
+// RAII temporary file: unique name, removed when it goes out of scope.
+class TempFile {
+ public:
+  explicit TempFile(std::string name) : path_(unique_temp_path(std::move(name))) {}
+  TempFile(const TempFile&) = delete;
+  TempFile& operator=(const TempFile&) = delete;
+  ~TempFile() {
+    std::error_code code;
+    std::filesystem::remove(path_, code);
+  }
+
+  [[nodiscard]] const std::filesystem::path& path() const noexcept { return path_; }
+  // Writes `text`, creating or truncating the file.
+  void write(std::string_view text) const {
+    std::ofstream output{path_, std::ios::binary | std::ios::trunc};
+    output << text;
+  }
+
+ private:
+  std::filesystem::path path_;
+};
+
+// RAII temporary directory, removed (recursively) when it goes out of scope.
+class TempDir {
+ public:
+  explicit TempDir(std::string name) : path_(unique_temp_path(std::move(name))) {
+    std::filesystem::create_directories(path_);
+  }
+  TempDir(const TempDir&) = delete;
+  TempDir& operator=(const TempDir&) = delete;
+  ~TempDir() {
+    std::error_code code;
+    std::filesystem::remove_all(path_, code);
+  }
+
+  [[nodiscard]] const std::filesystem::path& path() const noexcept { return path_; }
+  [[nodiscard]] std::filesystem::path file(std::string name) const { return path_ / name; }
+
+ private:
+  std::filesystem::path path_;
 };
 
 // A pass-through connection that records every statement it runs, so a test can

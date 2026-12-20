@@ -1,15 +1,15 @@
 #include <filesystem>
 
 #include "catch_amalgamated.hpp"
+#include "test_fixture.hpp"
 
 #include "dbexplorer/database/database.hpp"
 #include "dbexplorer/services/table_data_service.hpp"
 
 namespace {
 
-std::filesystem::path make_filled_database(const std::string& name, int rows) {
-  const auto path = std::filesystem::temp_directory_path() / name;
-  std::filesystem::remove(path);
+dbexplorer_test::FileGuard make_filled_database(const std::string& name, int rows) {
+  const auto path = dbexplorer_test::unique_temp_path(name);
   auto database = dbexplorer::database::make_sqlite_database();
   database->open(path);
   database->execute("CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT, value REAL)");
@@ -17,7 +17,7 @@ std::filesystem::path make_filled_database(const std::string& name, int rows) {
     database->execute("INSERT INTO items (id, name, value) VALUES (?1, ?2, ?3)",
                       {static_cast<long long>(i), "item-" + std::to_string(i), i * 1.5});
   }
-  return path;
+  return dbexplorer_test::FileGuard{path};
 }
 
 }  // namespace
@@ -75,7 +75,8 @@ TEST_CASE("Filtering narrows both rows and totals", "[data]") {
 }
 
 TEST_CASE("NULL values survive a round trip", "[data]") {
-  const auto path = std::filesystem::temp_directory_path() / "dbexplorer_data_null.db";
+  const auto path = dbexplorer_test::FileGuard{
+      dbexplorer_test::unique_temp_path("dbexplorer_data_null.db")};
   std::filesystem::remove(path);
   auto database = dbexplorer::database::make_sqlite_database();
   database->open(path);

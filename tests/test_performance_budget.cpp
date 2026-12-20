@@ -1,6 +1,8 @@
 #include <chrono>
 #include <string>
 
+#include <tuple>
+
 #include "catch_amalgamated.hpp"
 #include "test_fixture.hpp"
 
@@ -83,7 +85,7 @@ TEST_CASE("Navigating a large table costs one SELECT", "[perf]") {
   request.known_total_rows = fixture.cache.row_count("big");
   // Warm the metadata cache: measuring a cold cache here would measure SQLite's
   // schema lookup, not navigation.
-  fixture.cache.describe("big");
+  std::ignore = fixture.cache.describe("big");
   fixture.counting.reset();
 
   long long worst_ms = 0;

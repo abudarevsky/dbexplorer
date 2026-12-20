@@ -1,13 +1,14 @@
 #include <filesystem>
 
 #include "catch_amalgamated.hpp"
+#include "test_fixture.hpp"
 
 #include "dbexplorer/database/database.hpp"
 #include "dbexplorer/services/database_service.hpp"
 
 TEST_CASE("Statistics count objects and report integrity", "[database]") {
-  const auto path = std::filesystem::temp_directory_path() / "dbexplorer_dbstats.db";
-  std::filesystem::remove(path);
+  const auto path = dbexplorer_test::FileGuard{
+      dbexplorer_test::unique_temp_path("dbexplorer_dbstats.db")};
   auto database = dbexplorer::database::make_sqlite_database();
   database->open(path);
   database->execute("CREATE TABLE a (id INTEGER PRIMARY KEY, b_id INTEGER REFERENCES b(id))");

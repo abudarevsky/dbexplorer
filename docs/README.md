@@ -39,3 +39,11 @@ change attribution, a query result pane with its own selection and export source
 `phase-11/notes.md` — responsiveness: schema caching with DDL invalidation, no
 per-navigation recount, bounded query result retention, terminal-cell column
 layout, scrolling overlays, cooperative cancellation and measured budgets.
+
+`dependencies.md` — dependency versions, licences and the platforms that have
+not been verified.
+
+`phase-12/notes.md` — reproducible verification: isolated test fixtures, atomic
+query-history persistence with a corrupt-file recovery copy, parse-before-open
+command line, CMake options and presets, split core/UI test targets, CLI tests
+and a CI workflow.

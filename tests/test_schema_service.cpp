@@ -1,6 +1,7 @@
 #include <filesystem>
 
 #include "catch_amalgamated.hpp"
+#include "test_fixture.hpp"
 
 #include "dbexplorer/database/database.hpp"
 #include "dbexplorer/services/schema_service.hpp"
@@ -8,10 +9,8 @@
 namespace {
 
 // Creates a small database in a temporary file and returns its path.
-std::filesystem::path make_test_database(const std::string& name) {
-  const auto path = std::filesystem::temp_directory_path() / name;
-  std::filesystem::remove(path);
-  return path;
+dbexplorer_test::FileGuard make_test_database(const std::string& name) {
+  return dbexplorer_test::FileGuard{dbexplorer_test::unique_temp_path(name)};
 }
 
 }  // namespace

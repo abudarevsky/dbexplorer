@@ -112,10 +112,12 @@ App::App(std::filesystem::path database_path, bool read_only) : read_only_(read_
   export_service_ = std::make_unique<services::ExportService>(*database_);
   history_ = std::make_unique<services::QueryHistory>(services::QueryHistory::default_path());
   history_->load();
+  const std::string history_problem = history_->last_error();
 
   database_->open(database_path, read_only);
   refresh_objects();
   if (!objects_.empty()) select_object(0);
+  if (!history_problem.empty()) status_message_ = history_problem;
 }
 
 App::~App() {
@@ -332,6 +334,9 @@ void App::execute_query() {
     return;
   }
   history_->append(sql_buffer_.text());
+  // A history problem must never stop the query the user just ran, so it is
+  // reported in the status line instead of thrown or ignored.
+  if (!history_->last_error().empty()) status_message_ = history_->last_error();
   if (outcome.succeeded > 0) refresh_objects_after_script();
 
   std::string summary = std::to_string(query_changes_) + " rows changed";

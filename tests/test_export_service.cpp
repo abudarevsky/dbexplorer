@@ -13,8 +13,8 @@
 #include "dbexplorer/services/table_data_service.hpp"
 
 namespace {
-std::filesystem::path temp_file(const std::string& name) {
-  return std::filesystem::temp_directory_path() / name;
+dbexplorer_test::FileGuard temp_file(const std::string& name) {
+  return dbexplorer_test::FileGuard{dbexplorer_test::unique_temp_path(name)};
 }
 
 std::string read_file(const std::filesystem::path& path) {
@@ -42,7 +42,8 @@ TEST_CASE("CSV fields are quoted when needed", "[export]") {
 TEST_CASE("CSV export writes a header and quoted values", "[export]") {
   const auto path = temp_file("dbexplorer_export.csv");
   auto database = dbexplorer::database::make_sqlite_database();
-  database->open(temp_file("dbexplorer_export.db"));
+  const auto database_file = temp_file("dbexplorer_export.db");
+  database->open(database_file.path());
   const auto page = sample_page(*database);
 
   dbexplorer::services::ExportService service{*database};
@@ -62,7 +63,8 @@ TEST_CASE("CSV export writes a header and quoted values", "[export]") {
 TEST_CASE("JSON export produces null for NULL values", "[export]") {
   const auto path = temp_file("dbexplorer_export.json");
   auto database = dbexplorer::database::make_sqlite_database();
-  database->open(temp_file("dbexplorer_export_json.db"));
+  const auto database_file = temp_file("dbexplorer_export_json.db");
+  database->open(database_file.path());
   const auto page = sample_page(*database);
 
   dbexplorer::services::ExportService service{*database};
@@ -112,7 +114,7 @@ TEST_CASE("CSV import inserts rows in one transaction", "[export]") {
 
   const auto csv = temp_file("dbexplorer_import.csv");
   {
-    std::ofstream output{csv};
+    std::ofstream output{csv.path()};
     output << "id,name,note\n1,\"a, b\",1.5\n2,\"say \"\"hi\"\"\",\n3,last,7\n";
   }
 
@@ -140,7 +142,7 @@ TEST_CASE("An unknown CSV column is rejected before anything is written", "[expo
 
   const auto csv = temp_file("dbexplorer_import_bad.csv");
   {
-    std::ofstream output{csv};
+    std::ofstream output{csv.path()};
     output << "nope,alsonope\n1,2\n";
   }
 
@@ -163,7 +165,8 @@ TEST_CASE("CSV import refuses to join an open grid edit transaction", "[export][
   editor.insert_row("t", {dbexplorer::database::SqlValue{2LL},
                           dbexplorer::database::SqlValue{"pending"}});
 
-  const auto source = std::filesystem::temp_directory_path() / "dbexplorer_import_ownership.csv";
+  const auto source_guard = temp_file("dbexplorer_import_ownership.csv");
+  const auto& source = source_guard.path();
   {
     std::ofstream output(source);
     output << "id,name\n3,imported\n";
@@ -179,10 +182,11 @@ TEST_CASE("CSV import refuses to join an open grid edit transaction", "[export][
 }
 
 namespace {
-std::filesystem::path write_csv(const std::string& name, const std::string& body) {
-  const auto path = temp_file(name);
-  std::ofstream output{path};
+dbexplorer_test::FileGuard write_csv(const std::string& name, const std::string& body) {
+  auto path = temp_file(name);
+  std::ofstream output{path.path()};
   output << body;
+  output.close();
   return path;
 }
 }  // namespace
@@ -401,7 +405,8 @@ TEST_CASE("Exporting over the database is refused without touching it", "[export
     REQUIRE_FALSE(sidecar.warnings.empty());
   }
 
-  const auto alias = std::filesystem::temp_directory_path() / "dbexplorer_export_alias.db";
+  const auto alias_guard = temp_file("dbexplorer_export_alias.db");
+  const auto& alias = alias_guard.path();
   std::filesystem::remove(alias);
   std::filesystem::create_symlink(fixture.path(), alias);
   const auto via_link = service.write_csv(simple_page(database), alias);
@@ -418,7 +423,7 @@ TEST_CASE("Declining an overwrite leaves the target intact", "[export][safety]")
   const auto path = temp_file("dbexplorer_export_overwrite.csv");
   std::filesystem::remove(path);
   {
-    std::ofstream output{path};
+    std::ofstream output{path.path()};
     output << "precious\n";
   }
 
@@ -445,7 +450,7 @@ TEST_CASE("A failed export never replaces the destination", "[export][safety]") 
 
   // A directory that cannot be written to: the temporary file cannot be created,
   // so the existing file must survive and the failure must be reported.
-  const auto directory = std::filesystem::temp_directory_path() / "dbexplorer_export_ro";
+  const auto directory = dbexplorer_test::TempDir{"dbexplorer_export_ro"}.path();
   std::error_code code;
   std::filesystem::remove_all(directory, code);
   std::filesystem::create_directories(directory, code);

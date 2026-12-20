@@ -2,6 +2,7 @@
 #include <vector>
 
 #include "catch_amalgamated.hpp"
+#include "test_fixture.hpp"
 
 #include "dbexplorer/database/database.hpp"
 #include "dbexplorer/database/database_error.hpp"
@@ -9,13 +10,12 @@
 #include "dbexplorer/services/schema_service.hpp"
 
 namespace {
-std::filesystem::path fresh_database(const std::string& name) {
-  const auto path = std::filesystem::temp_directory_path() / name;
-  std::filesystem::remove(path);
+dbexplorer_test::FileGuard fresh_database(const std::string& name) {
+  const auto path = dbexplorer_test::unique_temp_path(name);
   auto database = dbexplorer::database::make_sqlite_database();
   database->open(path);
   database->execute("CREATE TABLE t (id INTEGER PRIMARY KEY, name TEXT NOT NULL, score REAL)");
-  return path;
+  return dbexplorer_test::FileGuard{path};
 }
 }  // namespace
 

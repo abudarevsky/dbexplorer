@@ -1,0 +1,49 @@
+name: CI
+
+# Verification is reproducible: every job uses the CMake presets from
+# CMakePresets.json, so a failure here can be reproduced with the same commands
+# that are documented in docs/phase-12/notes.md.
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  build-and-test:
+    name: ${{ matrix.name }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Apple Silicon: full configuration, including the UI.
+          - name: macOS arm64 (release)
+            os: macos-14
+            preset: release
+          # Intel: the same configuration on x86_64.
+          - name: macOS x86_64 (release)
+            os: macos-15-intel
+            preset: release
+          # Debug build with the sanitizers, which is the gate every phase must
+          # pass in addition to the normal build.
+          - name: macOS arm64 (sanitizers)
+            os: macos-14
+            preset: sanitize
+          # The core library and its tests must configure and run without FTXUI.
+          - name: macOS arm64 (core only, no FTXUI)
+            os: macos-14
+            preset: core-only
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install dependencies
+        run: brew install ftxui nlohmann-json
+
+      - name: Configure
+        run: cmake --preset ${{ matrix.preset }}
+
+      - name: Build
+        run: cmake --build --preset ${{ matrix.preset }} -j
+
+      - name: Test
+        run: ctest --preset ${{ matrix.preset }} --output-on-failure

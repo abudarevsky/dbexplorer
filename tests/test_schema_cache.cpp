@@ -1,3 +1,5 @@
+#include <tuple>
+
 #include "catch_amalgamated.hpp"
 #include "test_fixture.hpp"
 
@@ -40,10 +42,11 @@ TEST_CASE("Metadata is queried once and then served from the cache", "[cache]") 
   // The second round costs nothing, and the cache says so.
   REQUIRE(cache.hits() > 0);
   const std::size_t after_first_round = counting.statement_count();
-  cache.objects();
-  cache.describe("items");
-  cache.indexes_for("items");
-  cache.row_count("items");
+  // The results are not needed here; only the queries behind them are.
+  std::ignore = cache.objects();
+  std::ignore = cache.describe("items");
+  std::ignore = cache.indexes_for("items");
+  std::ignore = cache.row_count("items");
   REQUIRE(counting.statement_count() == after_first_round);
 }
 
@@ -82,7 +85,7 @@ TEST_CASE("Navigating pages does not recount or re-describe the table", "[cache]
   request.known_total_rows = cache.row_count("items");
   // Warm the column metadata, then start counting: from here on a page must cost
   // exactly one SELECT.
-  cache.describe("items");
+  std::ignore = cache.describe("items");
   counting.reset();
 
   for (long long page_index = 0; page_index < 10; ++page_index) {

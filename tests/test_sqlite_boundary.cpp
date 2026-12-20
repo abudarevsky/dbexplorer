@@ -18,14 +18,32 @@ using dbexplorer::database::Database;
 using dbexplorer::database::DatabaseError;
 using dbexplorer::database::SqlValue;
 
-std::unique_ptr<Database> open_temp(const std::string& name) {
-  const auto path = std::filesystem::temp_directory_path() /
-                    ("dbexplorer_boundary_" + name + ".db");
-  std::error_code ec;
-  std::filesystem::remove(path, ec);
+// An open database whose file is removed when the owner goes away. The guard is
+// declared first so the connection is closed before the file is deleted.
+class OwnedDatabase {
+ public:
+  OwnedDatabase(std::unique_ptr<Database> database, dbexplorer_test::FileGuard guard)
+      : guard_(std::move(guard)), database_(std::move(database)) {}
+  OwnedDatabase(const OwnedDatabase&) = delete;
+  OwnedDatabase& operator=(const OwnedDatabase&) = delete;
+  OwnedDatabase(OwnedDatabase&&) = default;
+  OwnedDatabase& operator=(OwnedDatabase&&) = default;
+
+  Database* operator->() const noexcept { return database_.get(); }
+  Database& ref() const noexcept { return *database_; }
+
+ private:
+  dbexplorer_test::FileGuard guard_;
+  std::unique_ptr<Database> database_;
+};
+
+OwnedDatabase open_temp(const std::string& name) {
+  auto guard = dbexplorer_test::FileGuard{
+      dbexplorer_test::unique_temp_path("dbexplorer_boundary_" + name + ".db")};
+  const auto path = guard.path();
   auto db = dbexplorer::database::make_sqlite_database();
   db->open(path);
-  return db;
+  return OwnedDatabase{std::move(db), std::move(guard)};
 }
 }  // namespace
 
@@ -98,7 +116,8 @@ TEST_CASE("Executing on a closed connection is a misuse, not a crash", "[sqlite]
   REQUIRE_NOTHROW(db->close());
   REQUIRE_NOTHROW(db->close());
 
-  const auto path = std::filesystem::temp_directory_path() / "dbexplorer_lifecycle.db";
+  const auto path = dbexplorer_test::FileGuard{
+      dbexplorer_test::unique_temp_path("dbexplorer_lifecycle.db")};
   std::error_code ec;
   std::filesystem::remove(path, ec);
   db->open(path);
@@ -115,7 +134,8 @@ TEST_CASE("Executing on a closed connection is a misuse, not a crash", "[sqlite]
 }
 
 TEST_CASE("A moved database keeps exactly one owner of the handle", "[sqlite][lifecycle]") {
-  const auto path = std::filesystem::temp_directory_path() / "dbexplorer_move.db";
+  const auto path = dbexplorer_test::FileGuard{
+      dbexplorer_test::unique_temp_path("dbexplorer_move.db")};
   std::error_code ec;
   std::filesystem::remove(path, ec);
 
@@ -163,14 +183,15 @@ TEST_CASE("Trailing executable SQL is rejected instead of dropped", "[sqlite][sq
 }
 
 TEST_CASE("Read-only opens use the literal path and refuse writes", "[sqlite][readonly]") {
-  const auto directory = std::filesystem::temp_directory_path() / "dbexplorer ro dir";
+  const dbexplorer_test::FileGuard directory{
+      dbexplorer_test::unique_temp_path("dbexplorer ro dir")};
   std::error_code ec;
-  std::filesystem::create_directories(directory, ec);
+  std::filesystem::create_directories(directory.path(), ec);
 
   // Each of these characters has a special meaning in a file: URI.
   for (const std::string name : {"plain.db", "with space.db", "hash#tag.db",
                                  "question?mark.db", "percent%20sign.db"}) {
-    const auto path = directory / name;
+    const auto path = directory.path() / name;
     std::filesystem::remove(path, ec);
     {
       auto writer = dbexplorer::database::make_sqlite_database();
@@ -193,7 +214,7 @@ TEST_CASE("Read-only opens use the literal path and refuse writes", "[sqlite][re
   }
 
   // A missing database is not created by a read-only open.
-  const auto missing = directory / "does_not_exist.db";
+  const auto missing = directory.path() / "does_not_exist.db";
   std::filesystem::remove(missing, ec);
   auto reader = dbexplorer::database::make_sqlite_database();
   REQUIRE_THROWS_AS(reader->open(missing, true), DatabaseError);

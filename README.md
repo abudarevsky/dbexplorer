@@ -28,16 +28,50 @@ dbexplorer new.db --readonly
 
 ## Build
 
-Dependencies (macOS, Homebrew): `brew install ftxui nlohmann-json` and any
-CMake ≥ 3.20. Catch2 is vendored in `third_party/catch2`, SQLite3 comes from the
-macOS SDK.
+Dependencies: CMake ≥ 3.20, a C++20 compiler, SQLite3, FTXUI and nlohmann/json
+(`brew install ftxui nlohmann-json` on macOS). Catch2 is vendored in
+`third_party/catch2`; see `docs/dependencies.md` for versions, licences and
+platforms that have *not* been verified.
+
+```bash
+cmake --preset release          # or: debug, sanitize, core-only, no-tests
+cmake --build --preset release -j
+ctest --preset release --output-on-failure
+./build/release/dbexplorer /path/to/database.db
+```
+
+Without CMake presets:
 
 ```bash
 cmake -S . -B build -DCMAKE_PREFIX_PATH=/usr/local
 cmake --build build -j
 ctest --test-dir build --output-on-failure
-./build/dbexplorer /path/to/database.db
 ```
+
+Options (all `ON` unless stated):
+
+| Option | Effect |
+| --- | --- |
+| `DBEXPLORER_BUILD_UI` | builds the FTXUI interface and the `dbexplorer` executable; `OFF` configures, builds and tests the core with no FTXUI installed |
+| `DBEXPLORER_BUILD_TESTS` | builds the test executables (also gated by CMake's `BUILD_TESTING`) |
+| `DBEXPLORER_SANITIZERS` | compiles with AddressSanitizer and UndefinedBehaviorSanitizer |
+
+Tests are split to match: `dbexplorer_core_tests` links the core only,
+`dbexplorer_ui_tests` needs FTXUI, and four `cli_*` tests run the executable to
+check that `--help` succeeds without creating a database and that bad arguments
+are refused.
+
+## Command line
+
+```
+dbexplorer <database.db> [options]
+  -r, --readonly, --read-only   open read-only
+  -h, --help                    print usage and exit
+  --                            treat everything after as a file name
+```
+
+Options are parsed before any database is opened, so `--help` never creates a
+file. A missing or unknown argument exits with status 2 and prints usage.
 
 ## Keys
 

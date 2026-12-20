@@ -153,8 +153,9 @@ TEST_CASE("A script that creates a table refreshes the object list", "[ui][keybo
 }
 
 TEST_CASE("F7 exports the focused source", "[ui][keyboard][export]") {
-  const auto directory = std::filesystem::temp_directory_path() / "dbexplorer_ui_export";
-  std::filesystem::create_directories(directory);
+  const dbexplorer_test::TempDir directory{"dbexplorer_ui_export"};
+  const auto& export_directory = directory.path();
+  std::filesystem::create_directories(export_directory);
   dbexplorer_test::TempDatabase fixture{"ui_export_source"};
   fixture.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, name TEXT)");
   fixture.execute("INSERT INTO t (name) VALUES ('a'), ('b')");
@@ -174,7 +175,7 @@ TEST_CASE("F7 exports the focused source", "[ui][keyboard][export]") {
   for (std::size_t i = 0; i < suggested.size(); ++i) app.press(Event::Backspace);
   REQUIRE(app.snapshot().prompt_text.empty());
 
-  const auto target = (directory / "ui_query_result.csv").string();
+  const auto target = (export_directory / "ui_query_result.csv").string();
   for (const char c : target) app.press(Event::Character(c));
   app.press(Event::Return);
 
