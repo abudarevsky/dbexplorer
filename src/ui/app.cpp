@@ -696,9 +696,11 @@ void App::import_csv(const std::filesystem::path& source) {
     set_status("Imported " + std::to_string(result.rows) + " row(s)");
     return;
   }
+  // A failed import commits nothing, so the grid is reloaded to show the real
+  // state and the message says how many rows were attempted.
   reload_page();
-  set_status("Import: " + std::to_string(result.rows) + " row(s), " +
-             std::to_string(result.warnings.size()) + " warning(s): " + result.warnings.front());
+  set_status("Import rolled back (" + std::to_string(result.rows_attempted) +
+             " row(s) attempted): " + result.warnings.front());
 }
 
 void App::submit_prompt() {

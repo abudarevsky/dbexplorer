@@ -102,51 +102,50 @@ TEST_CASE("Whole tables are streamed to CSV", "[export]") {
 }
 
 TEST_CASE("CSV import inserts rows in one transaction", "[export]") {
+  dbexplorer_test::TempDatabase database{"import_rows"};
+  auto& db = database.get();
+  db.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, name TEXT, note REAL)");
+
   const auto csv = temp_file("dbexplorer_import.csv");
   {
     std::ofstream output{csv};
-    output << "id,name,note\n1,\"a, b\",1.5\n2,say \"hi\",\n3,last,7\n";
+    output << "id,name,note\n1,\"a, b\",1.5\n2,\"say \"\"hi\"\"\",\n3,last,7\n";
   }
-  auto database = dbexplorer::database::make_sqlite_database();
-  const auto db_path = temp_file("dbexplorer_import.db");
-  database->open(db_path);
-  database->execute("CREATE TABLE t (id INTEGER PRIMARY KEY, name TEXT, note REAL)");
 
-  dbexplorer::services::ExportService service{*database};
+  dbexplorer::services::ExportService service{db};
   const auto result = service.csv_to_table("t", csv);
   REQUIRE(result.warnings.empty());
   REQUIRE(result.rows == 3);
+  REQUIRE(result.rows_attempted == 3);
 
-  const auto rows = database->execute("SELECT name FROM t WHERE id = 2");
-  REQUIRE(rows.row(0)[0].as_text().value_or("") == "say \"hi\"");
-  REQUIRE(database->execute("SELECT note FROM t WHERE id = 1").row(0)[0].as_real().value_or(0.0) ==
-          1.5);
-  // An empty CSV field becomes NULL.
-  REQUIRE(database->execute("SELECT note FROM t WHERE id = 2").row(0)[0].is_null());
+  REQUIRE(db.execute("SELECT name FROM t WHERE id = 2").row(0)[0].as_text().value_or("") ==
+          "say \"hi\"");
+  REQUIRE(db.execute("SELECT note FROM t WHERE id = 1").row(0)[0].as_real().value_or(0.0) == 1.5);
+  // An empty CSV field becomes NULL by default.
+  REQUIRE(db.execute("SELECT note FROM t WHERE id = 2").row(0)[0].is_null());
+  REQUIRE_FALSE(db.in_transaction());
 
   std::filesystem::remove(csv);
-  std::filesystem::remove(db_path);
 }
 
-TEST_CASE("Unknown CSV columns are reported as warnings", "[export]") {
+TEST_CASE("An unknown CSV column is rejected before anything is written", "[export]") {
+  dbexplorer_test::TempDatabase database{"import_unknown"};
+  auto& db = database.get();
+  db.execute("CREATE TABLE t (id INTEGER PRIMARY KEY)");
+  db.execute("INSERT INTO t (id) VALUES (9)");
+
   const auto csv = temp_file("dbexplorer_import_bad.csv");
   {
     std::ofstream output{csv};
     output << "nope,alsonope\n1,2\n";
   }
-  auto database = dbexplorer::database::make_sqlite_database();
-  const auto db_path = temp_file("dbexplorer_import_bad.db");
-  database->open(db_path);
-  database->execute("CREATE TABLE t (id INTEGER PRIMARY KEY)");
 
-  dbexplorer::services::ExportService service{*database};
-  const auto result = service.csv_to_table("t", csv);
-  // Two unknown columns plus the summary that nothing could be mapped.
-  REQUIRE(result.warnings.size() == 3);
-  REQUIRE(result.rows == 0);
+  dbexplorer::services::ExportService service{db};
+  REQUIRE_THROWS_AS(service.csv_to_table("t", csv), dbexplorer::database::DatabaseError);
+  REQUIRE(db.execute("SELECT COUNT(*) FROM t").row(0)[0].as_integer().value_or(0) == 1);
+  REQUIRE_FALSE(db.in_transaction());
 
   std::filesystem::remove(csv);
-  std::filesystem::remove(db_path);
 }
 
 TEST_CASE("CSV import refuses to join an open grid edit transaction", "[export][import]") {
@@ -172,5 +171,195 @@ TEST_CASE("CSV import refuses to join an open grid edit transaction", "[export][
   // The pending grid edit is untouched and still pending.
   REQUIRE(editor.has_pending_changes());
   REQUIRE(db.execute("SELECT COUNT(*) FROM t").row(0)[0].as_integer().value_or(-1) == 2);
+  editor.discard_pending();
+}
+
+namespace {
+std::filesystem::path write_csv(const std::string& name, const std::string& body) {
+  const auto path = temp_file(name);
+  std::ofstream output{path};
+  output << body;
+  return path;
+}
+}  // namespace
+
+TEST_CASE("A reordered header maps every value to its own column", "[import]") {
+  dbexplorer_test::TempDatabase database{"import_order"};
+  auto& db = database.get();
+  db.execute("CREATE TABLE t (a TEXT, b TEXT, c TEXT)");
+
+  const auto csv = write_csv("import_order.csv", "c,b,a\n3,2,1\n");
+  (void)dbexplorer::services::ExportService{db}.csv_to_table("t", csv);
+  std::filesystem::remove(csv);
+
+  const auto row = db.execute("SELECT a, b, c FROM t").row(0);
+  REQUIRE(row[0].as_text().value_or("") == "1");
+  REQUIRE(row[1].as_text().value_or("") == "2");
+  REQUIRE(row[2].as_text().value_or("") == "3");
+}
+
+TEST_CASE("A duplicated header column is rejected", "[import]") {
+  dbexplorer_test::TempDatabase database{"import_duplicate_header"};
+  auto& db = database.get();
+  db.execute("CREATE TABLE t (a TEXT, b TEXT)");
+
+  const auto csv = write_csv("import_duplicate_header.csv", "a,b,a\n1,2,3\n");
+  REQUIRE_THROWS_AS(dbexplorer::services::ExportService{db}.csv_to_table("t", csv),
+                    dbexplorer::database::DatabaseError);
+  std::filesystem::remove(csv);
+  REQUIRE(db.execute("SELECT COUNT(*) FROM t").row(0)[0].as_integer().value_or(0) == 0);
+}
+
+TEST_CASE("A multiline quoted field imports as one value", "[import]") {
+  dbexplorer_test::TempDatabase database{"import_multiline"};
+  auto& db = database.get();
+  db.execute("CREATE TABLE t (id INTEGER, note TEXT)");
+
+  const auto csv = write_csv("import_multiline.csv", "id,note\n1,\"line one\nline two\"\n2,x\n");
+  const auto result = dbexplorer::services::ExportService{db}.csv_to_table("t", csv);
+  std::filesystem::remove(csv);
+
+  REQUIRE(result.warnings.empty());
+  REQUIRE(result.rows == 2);
+  REQUIRE(db.execute("SELECT note FROM t WHERE id = 1").row(0)[0].as_text().value_or("") ==
+          "line one\nline two");
+}
+
+TEST_CASE("Text values keep their exact spelling in TEXT columns", "[import][affinity]") {
+  dbexplorer_test::TempDatabase database{"import_text"};
+  auto& db = database.get();
+  db.execute("CREATE TABLE t (id INTEGER, text TEXT, number INTEGER, real REAL)");
+
+  const auto csv = write_csv(
+      "import_text.csv",
+      "id,text,number,real\n1,007,007,007\n2,1-2,1-2,1-2\n"
+      "3,99999999999999999999999,99999999999999999999999,1e400\n");
+  const auto result = dbexplorer::services::ExportService{db}.csv_to_table("t", csv);
+  std::filesystem::remove(csv);
+  REQUIRE(result.warnings.empty());
+
+  // TEXT keeps the source spelling exactly.
+  REQUIRE(db.execute("SELECT text FROM t WHERE id = 1").row(0)[0].as_text().value_or("") == "007");
+  REQUIRE(db.execute("SELECT text FROM t WHERE id = 2").row(0)[0].as_text().value_or("") == "1-2");
+  REQUIRE(db.execute("SELECT text FROM t WHERE id = 3").row(0)[0].as_text().value_or("") ==
+          "99999999999999999999999");
+  // INTEGER affinity: SQLite stores what fits, and an overflow stays text rather
+  // than silently becoming zero.
+  REQUIRE(db.execute("SELECT number FROM t WHERE id = 1").row(0)[0].as_integer().value_or(0) == 7);
+  REQUIRE(db.execute("SELECT number FROM t WHERE id = 2").row(0)[0].as_text().value_or("") == "1-2");
+  // A number too large for INTEGER: SQLite's own affinity rules turn it into a
+  // REAL, which is documented backend behaviour and never a silent 0.
+  const auto overflow = db.execute("SELECT number FROM t WHERE id = 3").row(0)[0];
+  REQUIRE(overflow.type() == dbexplorer::database::SqlType::Real);
+  REQUIRE(overflow.as_real().value_or(0.0) > 9.9e22);
+  // REAL affinity converts what it can.
+  REQUIRE(db.execute("SELECT real FROM t WHERE id = 3").row(0)[0].as_real().has_value());
+}
+
+TEST_CASE("Empty fields follow the configured NULL policy", "[import]") {
+  dbexplorer_test::TempDatabase database{"import_empty"};
+  auto& db = database.get();
+  db.execute("CREATE TABLE t (id INTEGER, note TEXT)");
+
+  dbexplorer::services::CsvImportOptions options;
+  options.empty_field = dbexplorer::services::CsvImportOptions::EmptyField::AsEmptyText;
+  const auto csv = write_csv("import_empty.csv", "id,note\n1,\n");
+  (void)dbexplorer::services::ExportService{db}.csv_to_table("t", csv, options);
+  std::filesystem::remove(csv);
+
+  const auto note = db.execute("SELECT note FROM t").row(0)[0];
+  REQUIRE_FALSE(note.is_null());
+  REQUIRE(note.as_text().value_or("x") == "");
+}
+
+TEST_CASE("A duplicate row rolls the whole import back", "[import][atomic]") {
+  dbexplorer_test::TempDatabase database{"import_atomic"};
+  auto& db = database.get();
+  db.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, note TEXT)");
+  db.execute("INSERT INTO t (id, note) VALUES (2, 'existing')");
+
+  // valid, duplicate of the stored row, valid
+  const auto csv = write_csv("import_atomic.csv", "id,note\n1,first\n2,clash\n3,third\n");
+  const auto result = dbexplorer::services::ExportService{db}.csv_to_table("t", csv);
+  std::filesystem::remove(csv);
+
+  REQUIRE_FALSE(result.warnings.empty());
+  // Zero rows committed: the two valid rows are not left behind.
+  REQUIRE(result.rows == 0);
+  REQUIRE(db.execute("SELECT COUNT(*) FROM t").row(0)[0].as_integer().value_or(0) == 1);
+  REQUIRE(db.execute("SELECT note FROM t WHERE id = 2").row(0)[0].as_text().value_or("") ==
+          "existing");
+  REQUIRE_FALSE(db.in_transaction());
+}
+
+TEST_CASE("A ragged record is rejected with its position", "[import]") {
+  dbexplorer_test::TempDatabase database{"import_ragged"};
+  auto& db = database.get();
+  db.execute("CREATE TABLE t (a TEXT, b TEXT)");
+
+  const auto csv = write_csv("import_ragged.csv", "a,b\n1,one\n2\n3,three\n");
+  const auto result = dbexplorer::services::ExportService{db}.csv_to_table("t", csv);
+  std::filesystem::remove(csv);
+
+  REQUIRE_FALSE(result.warnings.empty());
+  // Line 3 of the file holds the two-field record (line 1 is the header).
+  REQUIRE(result.warnings.front().find("Record 3") != std::string::npos);
+  REQUIRE(result.rows == 0);
+  REQUIRE(db.execute("SELECT COUNT(*) FROM t").row(0)[0].as_integer().value_or(0) == 0);
+}
+
+TEST_CASE("A malformed record leaves nothing behind and no lock", "[import][atomic]") {
+  dbexplorer_test::TempDatabase database{"import_malformed"};
+  auto& db = database.get();
+  db.execute("CREATE TABLE t (a TEXT, b TEXT)");
+
+  const auto csv = write_csv("import_malformed.csv", "a,b\n1,ok\n2,\"broken\n");
+  const auto result = dbexplorer::services::ExportService{db}.csv_to_table("t", csv);
+  std::filesystem::remove(csv);
+
+  REQUIRE_FALSE(result.warnings.empty());
+  REQUIRE(result.rows == 0);
+  REQUIRE(db.execute("SELECT COUNT(*) FROM t").row(0)[0].as_integer().value_or(0) == 0);
+  // No transaction is left open, so the database is not locked afterwards.
+  REQUIRE_FALSE(db.in_transaction());
+  REQUIRE_NOTHROW(db.execute("INSERT INTO t (a, b) VALUES ('x', 'y')"));
+  db.execute("DELETE FROM t");
+}
+
+TEST_CASE("A truncated file is a failure, not a short import", "[import]") {
+  dbexplorer_test::TempDatabase database{"import_truncated"};
+  auto& db = database.get();
+  db.execute("CREATE TABLE t (a TEXT)");
+
+  // The file ends inside a quoted field: the reader must not call it EOF.
+  const auto csv = write_csv("import_truncated.csv", "a\n1\n2,\"oops\n");
+  const auto result = dbexplorer::services::ExportService{db}.csv_to_table("t", csv);
+  std::filesystem::remove(csv);
+
+  REQUIRE_FALSE(result.warnings.empty());
+  REQUIRE(result.rows == 0);
+  REQUIRE(db.execute("SELECT COUNT(*) FROM t").row(0)[0].as_integer().value_or(0) == 0);
+}
+
+TEST_CASE("An import refuses to run on top of pending grid edits", "[import][atomic]") {
+  dbexplorer_test::TempDatabase database{"import_pending"};
+  auto& db = database.get();
+  db.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, note TEXT)");
+  db.execute("INSERT INTO t (id, note) VALUES (1, 'stored')");
+
+  dbexplorer::services::SchemaService schema{db};
+  dbexplorer::services::DataEditor editor{db, schema};
+  editor.update_value("t", dbexplorer::services::RowIdentity{"t", {"id"}, false},
+                      {dbexplorer::database::SqlValue{1LL}}, "note",
+                      dbexplorer::database::SqlValue{"pending edit"});
+
+  const auto csv = write_csv("import_pending.csv", "id,note\n2,imported\n");
+  REQUIRE_THROWS_AS(dbexplorer::services::ExportService{db}.csv_to_table("t", csv),
+                    dbexplorer::database::DatabaseError);
+  std::filesystem::remove(csv);
+
+  // The pending edit survived and is still pending.
+  REQUIRE(editor.has_pending_changes());
+  REQUIRE(db.execute("SELECT COUNT(*) FROM t").row(0)[0].as_integer().value_or(0) == 1);
   editor.discard_pending();
 }

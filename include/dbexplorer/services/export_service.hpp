@@ -13,10 +13,37 @@ namespace dbexplorer::services {
 // Outcome of an export or import operation.
 struct TransferResult {
   std::filesystem::path path;
+  // For an export: rows written. For an import: rows committed, which is zero
+  // whenever the import failed, because an import is all-or-nothing.
   std::size_t rows = 0;
+  // For an import: rows handed to the database before the outcome was known.
+  // Keeping attempted and committed apart is what makes a partial import
+  // visible instead of looking like success.
+  std::size_t rows_attempted = 0;
   // Problems that were reported to the user; empty means success.
   std::vector<std::string> warnings;
-  [[nodiscard]] bool failed() const { return !path.empty() && warnings.empty(); }
+  [[nodiscard]] bool failed() const { return !warnings.empty(); }
+};
+
+// How a CSV import treats its input.
+struct CsvImportOptions {
+  // An empty CSV field is NULL by default: that is what the export writes for
+  // NULL, so an export/import round trip is lossless. Set AsEmptyText to import
+  // empty fields as empty strings instead.
+  enum class EmptyField { AsNull, AsEmptyText };
+  EmptyField empty_field = EmptyField::AsNull;
+
+  // Fields are always bound as text and SQLite applies the declared column
+  // affinity; nothing is inferred here, so "007", "1-2" and huge integers keep
+  // their exact spelling in TEXT columns and follow SQLite rules elsewhere.
+  //
+  // Header columns must name existing table columns. Unknown or duplicated
+  // names are rejected rather than guessed at, because dropping a column used
+  // to shift every remaining value into the wrong place.
+  bool allow_missing_columns = false;
+
+  std::size_t max_record_bytes = 8u * 1024u * 1024u;
+  std::size_t max_field_bytes = 1u * 1024u * 1024u;
 };
 
 // CSV / JSON export and CSV import.
@@ -41,11 +68,16 @@ class ExportService {
                                             const std::filesystem::path& target,
                                             long long max_rows = 0) const;
 
-  // Imports a CSV file into an existing table, one transaction for the whole
-  // file. The header row names the target columns. Returns the number of rows
-  // imported plus warnings for lines that could not be mapped.
+  // Imports a CSV file into an existing table, all-or-nothing.
+  //
+  // The header row names the target columns and may list them in any order;
+  // unknown or duplicated names are rejected before anything is written. Fields
+  // are bound as text so SQLite's own affinity rules apply. Any parse, width,
+  // constraint, read or commit failure rolls the whole file back: either every
+  // record is imported or none is.
   [[nodiscard]] TransferResult csv_to_table(const std::string& table,
-                                            const std::filesystem::path& source) const;
+                                            const std::filesystem::path& source,
+                                            const CsvImportOptions& options = {}) const;
 
  private:
   database::Database& database_;

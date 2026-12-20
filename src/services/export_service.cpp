@@ -1,8 +1,11 @@
 #include "dbexplorer/services/export_service.hpp"
 
+#include "dbexplorer/services/csv_record.hpp"
+
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
+#include <sstream>
 #include <utility>
 
 #include <nlohmann/json.hpp>
@@ -55,38 +58,13 @@ void ensure_parent(const std::filesystem::path& target) {
 }  // namespace
 
 std::vector<std::string> parse_csv_line(std::string_view line) {
-  std::vector<std::string> fields;
-  std::string field;
-  bool quoted = false;
-  for (std::size_t i = 0; i < line.size(); ++i) {
-    const char c = line[i];
-    if (quoted) {
-      if (c == '"') {
-        if (i + 1 < line.size() && line[i + 1] == '"') {
-          field += '"';
-          ++i;
-        } else {
-          quoted = false;
-        }
-      } else {
-        field += c;
-      }
-      continue;
-    }
-    if (c == '"' && field.empty()) {
-      quoted = true;
-      continue;
-    }
-    if (c == ',') {
-      fields.push_back(field);
-      field.clear();
-      continue;
-    }
-    if (c == '\r') continue;
-    field += c;
-  }
-  fields.push_back(field);
-  return fields;
+  // One parser for the whole project: the record reader defines what a field
+  // is, so this convenience wrapper cannot drift from it.
+  std::istringstream input{std::string{line}};
+  CsvRecordReader reader{input};
+  CsvRecord record;
+  if (!reader.next(record)) return {};
+  return std::move(record.fields);
 }
 
 TransferResult ExportService::write_csv(const services::PageResult& page,
@@ -219,44 +197,69 @@ TransferResult ExportService::table_to_csv(const std::string& table,
 }
 
 TransferResult ExportService::csv_to_table(const std::string& table,
-                                           const std::filesystem::path& source) const {
+                                           const std::filesystem::path& source,
+                                           const CsvImportOptions& options) const {
   TransferResult result;
   result.path = source;
 
-  std::ifstream input(source);
+  std::ifstream input(source, std::ios::binary);
   if (!input.is_open()) {
-    result.warnings.push_back("Cannot open " + source.string());
-    return result;
+    // No SQLite result code: this is a filesystem failure, not a database one.
+    throw database::DatabaseError("Cannot open " + source.string());
   }
 
-  std::string header;
-  if (!std::getline(input, header)) {
-    result.warnings.push_back("File is empty");
-    return result;
-  }
-  const auto header_fields = parse_csv_line(header);
-
-  // Map header names onto real table columns; unknown columns are reported.
   const auto schema = SchemaService{database_}.describe_table(table);
+  CsvReadOptions read_options;
+  read_options.max_record_bytes = options.max_record_bytes;
+  read_options.max_field_bytes = options.max_field_bytes;
+  CsvRecordReader reader{input, read_options};
+
+  // --- header -------------------------------------------------------------
+  CsvRecord header;
+  try {
+    if (!reader.next(header)) {
+      throw database::DatabaseError("The CSV file " + source.string() + " is empty");
+    }
+  } catch (const CsvError& error) {
+    throw database::DatabaseError(std::string{"CSV header: "} + error.what());
+  }
+
+  // Source position -> destination column. Keeping the mapping explicit is what
+  // stops a missing column from shifting every later value left.
   std::vector<std::size_t> targets;
   std::vector<std::string> names;
-  for (const std::string& field : header_fields) {
-    bool found = false;
+  targets.reserve(header.fields.size());
+  names.reserve(header.fields.size());
+  for (std::size_t index = 0; index < header.fields.size(); ++index) {
+    const std::string& name = header.fields[index];
+    if (name.empty()) {
+      throw database::DatabaseError("CSV header column " + std::to_string(index + 1) +
+                                    " has no name");
+    }
+    std::size_t match = schema.columns.size();
     for (std::size_t column = 0; column < schema.columns.size(); ++column) {
-      if (schema.columns[column].name == field) {
-        targets.push_back(column);
-        found = true;
+      if (schema.columns[column].name == name) {
+        match = column;
         break;
       }
     }
-    if (!found) {
-      result.warnings.push_back("Column '" + field + "' does not exist in " + table);
+    if (match == schema.columns.size()) {
+      if (options.allow_missing_columns) continue;
+      throw database::DatabaseError("CSV column '" + name + "' (position " +
+                                    std::to_string(index + 1) +
+                                    ") does not exist in " + table);
     }
-    names.push_back(field);
+    for (const std::size_t existing : targets) {
+      if (existing == match) {
+        throw database::DatabaseError("CSV column '" + name +
+                                      "' appears more than once in the header");
+      }
+    }
+    targets.push_back(match);
+    names.push_back(name);
   }
   if (targets.empty()) {
-    result.warnings.push_back("No CSV column matches a column of " + table);
-    return result;
+    throw database::DatabaseError("No CSV column matches a column of " + table);
   }
 
   std::string sql = "INSERT INTO " + SchemaService::quote_identifier(table) + " (";
@@ -265,64 +268,74 @@ TransferResult ExportService::csv_to_table(const std::string& table,
     sql += SchemaService::quote_identifier(schema.columns[targets[i]].name);
   }
   sql += ") VALUES (";
-  for (std::size_t i = 0; i < targets.size(); ++i) sql += i == 0 ? "?" : ", ?";
+  for (std::size_t i = 0; i < targets.size(); ++i) sql += i == 0 ? "?1" : ", ?" + std::to_string(i + 1);
   sql += ")";
 
+  // --- rows ---------------------------------------------------------------
   // The import owns its transaction; a grid edit transaction that is already
-  // open makes this throw instead of joining (and later committing) someone
-  // else's work. Phase 8 replaces the row handling with an atomic, validated
-  // import, but the ownership rule applies already.
+  // open makes `begin` throw instead of joining someone else's work. Every
+  // failure below leaves the destructor to roll the whole file back, so a
+  // rejected import can never commit a subset.
   database::TransactionSession session{database_};
   session.begin(database::SessionOwner::CsvImport);
 
-  std::string line;
-  while (std::getline(input, line)) {
-    if (line.empty()) continue;
-    const auto fields = parse_csv_line(line);
-    std::vector<database::SqlValue> params;
-    params.reserve(targets.size());
-    for (std::size_t i = 0; i < targets.size(); ++i) {
-      const std::size_t index = i < fields.size() ? i : std::string::npos;
-      const std::string text = index == std::string::npos ? std::string{} : fields[index];
-      if (text.empty()) {
-        params.push_back(database::SqlValue{});  // NULL
-        continue;
+  try {
+    CsvRecord row;
+    while (reader.next(row)) {
+      if (row.fields.size() != targets.size()) {
+        throw database::DatabaseError(
+            "Record " + std::to_string(row.start_line) + " has " +
+            std::to_string(row.fields.size()) + " field(s) but the header names " +
+            std::to_string(targets.size()) + "; the file is not imported");
       }
-      // Numeric fields keep their SQLite type; everything else stays text so
-      // that values like "007" or identifiers are not mangled.
-      bool numeric = true;
-      bool has_separator = false;
-      for (std::size_t c = 0; c < text.size(); ++c) {
-        const char ch = text[c];
-        if (ch == '.' || ch == 'e' || ch == 'E' || ch == '+' || ch == '-') has_separator = true;
-        else if (ch < '0' || ch > '9') { numeric = false; break; }
-      }
-      if (numeric && !text.empty() && text.find_first_not_of("0123456789") == std::string::npos) {
-        long long value = 0;
-        try {
-          value = std::stoll(text);
-        } catch (...) {
-          value = 0;
+      std::vector<database::SqlValue> params;
+      params.reserve(targets.size());
+      for (std::size_t i = 0; i < targets.size(); ++i) {
+        const std::string& text = row.fields[i];
+        if (text.empty() && options.empty_field == CsvImportOptions::EmptyField::AsNull) {
+          params.push_back(database::SqlValue{});
+          continue;
         }
-        params.push_back(database::SqlValue{value});
-      } else if (numeric && has_separator) {
-        try {
-          params.push_back(database::SqlValue{std::stod(text)});
-        } catch (...) {
-          params.push_back(database::SqlValue{text});
-        }
-      } else {
+        // Always text: SQLite applies the declared affinity of the column, so
+        // "007", "1-2" and integers beyond int64 keep their exact spelling in
+        // TEXT columns instead of being mangled on the way in.
         params.push_back(database::SqlValue{text});
       }
+      try {
+        database_.execute(sql, params);
+      } catch (const database::DatabaseError& error) {
+        throw database::DatabaseError("Record " + std::to_string(row.start_line) +
+                                          ": " + error.what() +
+                                          "; the file is not imported",
+                                      error.error_code());
+      }
+      ++result.rows_attempted;
     }
-    try {
-      database_.execute(sql, params);
-      ++result.rows;
-    } catch (const database::DatabaseError& error) {
-      result.warnings.push_back("Line " + std::to_string(result.rows + 1) + ": " + error.what());
-    }
+  } catch (const CsvError& error) {
+    session.rollback();
+    result.warnings.push_back(error.what());
+    return result;
+  } catch (const database::DatabaseError& error) {
+    session.rollback();
+    result.warnings.push_back(error.what());
+    return result;
   }
-  session.commit();
+
+  // The stream must have ended cleanly: a truncated file is a failure, not EOF.
+  if (input.bad()) {
+    session.rollback();
+    result.warnings.push_back("Reading " + source.string() + " failed");
+    return result;
+  }
+
+  try {
+    session.commit();
+  } catch (const database::DatabaseError& error) {
+    result.warnings.push_back(error.what());
+    return result;
+  }
+  // Only a committed import counts as imported rows.
+  result.rows = result.rows_attempted;
   return result;
 }
 

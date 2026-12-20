@@ -24,3 +24,6 @@ transaction ownership, UTF-8 text buffer, guarded quit.
 
 `phase-7/notes.md` — SQLite boundary hardening: value fidelity, single-statement
 API, read-only opens, extended result codes.
+
+`phase-8/notes.md` — CSV import: logical records, validated header, no type
+inference, all-or-nothing.
