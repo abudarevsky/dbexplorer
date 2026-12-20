@@ -1,0 +1,225 @@
+#pragma once
+
+#include <filesystem>
+#include <memory>
+#include <optional>
+#include <string>
+#include <vector>
+
+#include <ftxui/component/event.hpp>
+#include <ftxui/dom/elements.hpp>
+
+#include "dbexplorer/database/database.hpp"
+#include "dbexplorer/models/schema.hpp"
+#include "dbexplorer/services/data_editor.hpp"
+#include "dbexplorer/services/database_service.hpp"
+#include "dbexplorer/services/export_service.hpp"
+#include "dbexplorer/services/query_history.hpp"
+#include "dbexplorer/services/query_service.hpp"
+#include "dbexplorer/services/schema_service.hpp"
+#include "dbexplorer/services/sql_statements.hpp"
+#include "dbexplorer/services/table_data_service.hpp"
+
+namespace ftxui {
+class App;
+}
+
+namespace dbexplorer::ui {
+
+// Which pane receives the keyboard input.
+enum class Panel { Structure, Data };
+
+// Content shown in the main area.
+enum class View { Browser, Schema, Editor, DatabaseInfo };
+
+// Modal state layered on top of the main view.
+enum class Overlay { None, Help, Filter, History, Prompt, Confirm, Export, Inspect };
+
+// What a text prompt is collecting.
+enum class PromptMode { None, Filter, EditCell, ImportCsv, ExportTarget };
+
+// What a confirmation dialog decides.
+enum class ConfirmAction { DeleteRow, QuitWithPendingChanges, RollbackChanges };
+
+// Top level application object: owns the database connection, the inspection
+// services and all view state.
+class App {
+ public:
+  App(std::filesystem::path database_path, bool read_only = false);
+  ~App();
+
+  App(const App&) = delete;
+  App& operator=(const App&) = delete;
+
+  // Opens the database and runs the terminal UI until the user quits.
+  [[nodiscard]] int run();
+
+ private:
+  // --- data loading ------------------------------------------------------
+  void refresh_objects();
+  void reload_page();
+  void select_object(std::size_t index);
+  void load_schema();
+
+  // --- navigation --------------------------------------------------------
+  void move_object_selection(int delta);
+  void move_row_selection(int delta);
+  void move_column_selection(int delta);
+  void scroll_columns(int delta);
+  void change_page(int delta);
+  void goto_first_or_last_page(bool last);
+  void cycle_sort();
+  void change_page_size(int delta);
+  void apply_filter();
+
+  // --- data editing ------------------------------------------------------
+  void edit_selected_cell();
+  void insert_row();
+  void delete_selected_row();
+  void commit_changes();
+  void rollback_changes();
+  void request_exit();
+  [[nodiscard]] bool editing_allowed() const;
+  bool exit_requested_ = false;
+  bool read_only_ = false;
+  [[nodiscard]] std::string current_table() const;
+
+  void load_database_info();
+  void inspect_selected_value();
+  [[nodiscard]] bool selection_is_data_bearing() const;
+
+  // --- export / import ---------------------------------------------------
+  void open_export_menu();
+  void run_export(int selection);
+  void import_csv(const std::filesystem::path& source);
+
+  void open_prompt(PromptMode mode, std::string label, std::string initial);
+  void submit_prompt();
+  void ask_confirm(std::string message, ConfirmAction action);
+  void submit_confirm(bool accept);
+
+  // --- status ------------------------------------------------------------
+  void set_status(std::string message);
+  [[nodiscard]] std::string status_text() const;
+  [[nodiscard]] bool has_selection() const;
+
+  // --- rendering ---------------------------------------------------------
+  [[nodiscard]] ftxui::Element render_sidebar() const;
+  [[nodiscard]] ftxui::Element render_browser() const;
+  // Not const: it caches the line count so scrolling can clamp correctly.
+  ftxui::Element render_schema();
+  [[nodiscard]] ftxui::Element render_editor() const;
+  [[nodiscard]] ftxui::Element render_history_overlay() const;
+  // Shared grid renderer used by both the table view and query results.
+  [[nodiscard]] ftxui::Element render_grid(
+      const services::PageResult& data, const std::string& title, int selected_row,
+      int selected_column, const std::optional<std::string>& sort_column,
+      services::SortDirection sort_direction, bool focused) const;
+  [[nodiscard]] ftxui::Element render_help() const;
+  [[nodiscard]] ftxui::Element render_filter_prompt() const;
+  [[nodiscard]] ftxui::Element render_prompt() const;
+  [[nodiscard]] ftxui::Element render_confirm() const;
+  [[nodiscard]] ftxui::Element render_database_info() const;
+  [[nodiscard]] ftxui::Element render_inspector() const;
+  [[nodiscard]] ftxui::Element render_export_menu() const;
+  [[nodiscard]] ftxui::Element render_status_bar() const;
+  [[nodiscard]] ftxui::Element render_grid_header(
+      const services::PageResult& data, const std::vector<std::size_t>& widths,
+      const std::optional<std::string>& sort_column,
+      services::SortDirection sort_direction) const;
+  [[nodiscard]] ftxui::Element render_grid_row(
+      const services::PageResult& data, const std::vector<std::size_t>& widths,
+      std::size_t row_index, long long first_row_number, int selected_row,
+      int selected_column, bool highlight_column) const;
+  [[nodiscard]] std::vector<std::size_t> compute_column_widths(
+      const services::PageResult& data) const;
+
+  // --- keyboard ----------------------------------------------------------
+  bool handle_event(const ftxui::Event& event, ftxui::App& screen);
+  bool handle_filter_event(const ftxui::Event& event);
+  bool handle_browser_event(const ftxui::Event& event);
+  bool handle_schema_event(const ftxui::Event& event);
+  bool handle_editor_event(const ftxui::Event& event);
+  bool handle_history_event(const ftxui::Event& event);
+  bool handle_prompt_event(const ftxui::Event& event);
+  bool handle_confirm_event(const ftxui::Event& event);
+  bool handle_export_event(const ftxui::Event& event);
+  bool handle_database_info_event(const ftxui::Event& event);
+
+  std::unique_ptr<database::Database> database_;
+  std::unique_ptr<services::SchemaService> schema_service_;
+  std::unique_ptr<services::TableDataService> table_data_;
+  std::unique_ptr<services::DataEditor> editor_;
+  std::unique_ptr<services::ExportService> export_service_;
+  std::unique_ptr<services::DatabaseService> database_service_;
+
+  std::vector<models::ObjectInfo> objects_;
+  int selected_object_ = -1;
+
+  services::PageResult page_;
+  long long current_page_ = 0;
+  std::vector<long long> page_sizes_ = {25, 50, 100, 250, 500};
+  std::size_t page_size_index_ = 1;
+  int selected_row_ = 0;
+  int selected_column_ = 0;
+  // First column shown when the grid is wider than the terminal.
+  int column_offset_ = 0;
+
+  std::optional<std::string> sort_column_;
+  services::SortDirection sort_direction_ = services::SortDirection::Ascending;
+  std::string filter_applied_;
+  std::string filter_draft_;
+
+  // SQL editor state.
+  void execute_query();
+  void insert_at_cursor(std::string text);
+  void erase_at_cursor();
+  void move_cursor(int delta);
+  void move_cursor_line(int delta);
+  [[nodiscard]] std::size_t cursor_line() const;
+  [[nodiscard]] std::size_t cursor_column() const;
+  void load_history_entry(std::size_t index);
+
+  std::unique_ptr<services::QueryService> query_service_;
+  std::unique_ptr<services::QueryHistory> history_;
+  std::string sql_buffer_;
+  std::size_t sql_cursor_ = 0;
+  services::PageResult query_result_;
+  bool query_executed_ = false;
+  std::vector<std::string> query_errors_;
+  long long query_changes_ = 0;
+  std::size_t query_statement_count_ = 0;
+  double query_elapsed_ms_ = 0.0;
+  int history_selection_ = 0;
+
+  // Definition of the selected index or trigger (data-free objects).
+  std::string object_definition_;
+  services::DatabaseStatistics database_stats_;
+  bool database_info_loaded_ = false;
+  std::string inspector_text_;
+
+  models::TableSchema table_schema_;
+  bool schema_loaded_ = false;
+  int schema_scroll_ = 0;
+  int schema_line_count_ = 0;
+
+  // Editing / prompt state.
+  std::optional<std::string> row_identity_;
+  std::string prompt_draft_;
+  std::string prompt_label_;
+  PromptMode prompt_mode_ = PromptMode::None;
+  std::string confirm_message_;
+  ConfirmAction confirm_action_ = ConfirmAction::DeleteRow;
+  int export_selection_ = 0;
+
+  Panel active_panel_ = Panel::Data;
+  View view_ = View::Browser;
+  Overlay overlay_ = Overlay::None;
+  std::string status_message_;
+
+  // Terminal geometry, refreshed at the beginning of every frame.
+  int term_width_ = 100;
+  int term_height_ = 30;
+};
+
+}  // namespace dbexplorer::ui

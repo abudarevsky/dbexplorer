@@ -1,0 +1,82 @@
+# DBExplorer
+
+A terminal database browser for SQLite files, in the spirit of a lightweight
+DBeaver / TablePlus. Keyboard driven, C++20, built on FTXUI, SQLite3,
+nlohmann/json and Catch2.
+
+```
+dbexplorer ~/databases/application.db
+dbexplorer new.db --readonly
+```
+
+## Features
+
+- **Browser**: sidebar with tables, views, indexes and triggers; structure view
+  with columns, types, primary keys, foreign keys, indexes, triggers and the
+  original DDL.
+- **Data grid**: row numbers, pagination, sorting, filtering, horizontal and
+  vertical scrolling, distinct colours for NULL / numbers / strings / blobs,
+  full-value inspection.
+- **SQL editor**: multi-line buffer, script execution, execution time, affected
+  row count, per-statement error reporting, query history persisted as JSON and
+  an `EXPLAIN QUERY PLAN` viewer.
+- **Editing**: insert rows, edit cells, delete rows — all inside one explicit
+  transaction with commit / rollback and confirmations before destructive
+  actions.
+- **Transfer**: CSV and JSON export (page or whole table, streamed), CSV import.
+- **Inspection**: database statistics and `PRAGMA integrity_check` in one panel.
+
+## Build
+
+Dependencies (macOS, Homebrew): `brew install ftxui nlohmann-json` and any
+CMake ≥ 3.20. Catch2 is vendored in `third_party/catch2`, SQLite3 comes from the
+macOS SDK.
+
+```bash
+cmake -S . -B build -DCMAKE_PREFIX_PATH=/usr/local
+cmake --build build -j
+ctest --test-dir build --output-on-failure
+./build/dbexplorer /path/to/database.db
+```
+
+## Keys
+
+| Key | Action |
+| --- | --- |
+| `F1` | Help (lists every shortcut) |
+| `F2` | SQL editor |
+| `F3` | Table structure |
+| `F4` | Edit the selected cell |
+| `F5` | Refresh |
+| `F6` | Switch pane |
+| `F7` | Export (CSV / JSON) |
+| `F8` | Query history |
+| `F9` | Database info and integrity check |
+| `F10` / `q` | Quit |
+| `Esc` | Back or cancel |
+| arrows | Navigate |
+| `Enter` | Inspect full value / sort by column |
+| `PgUp` / `PgDn`, `Home` / `End` | Page and row movement |
+| `Ctrl+Up/Down`, `Ctrl+Left/Right` | First/last page, scroll columns |
+| `[` / `]` | Page size |
+| `Ctrl+F` | Filter |
+| `Ctrl+E` | Execute SQL |
+| `Ctrl+S` / `Ctrl+Z` | Commit / roll back pending changes |
+| `n` / `d` | Insert row / delete row |
+| `p` | Import CSV |
+
+## Layout
+
+```
+include/dbexplorer/{database,models,services,ui}   public interfaces
+src/database      SQLite backend behind the Database interface
+src/services      schema inspection, data pages, queries, editing, transfer
+src/ui            FTXUI application (the only FTXUI dependent code)
+tests             Catch2 unit tests for everything except the UI
+docs              per-phase notes, build commands and acceptance criteria
+```
+
+Database logic never depends on FTXUI: `dbexplorer_core` links only SQLite and
+json, so another backend can implement `database::Database` later.
+
+See [docs/](docs/README.md) for the phase-by-phase notes.

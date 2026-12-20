@@ -1,0 +1,67 @@
+#pragma once
+
+#include <filesystem>
+#include <memory>
+#include <string>
+#include <vector>
+
+#include "dbexplorer/database/result_set.hpp"
+#include "dbexplorer/database/sql_value.hpp"
+
+namespace dbexplorer::database {
+
+// Backend independent database interface.
+//
+// Everything above this layer (services, UI) talks only to `Database`, so a
+// PostgreSQL or MySQL backend can be added later by implementing the same
+// interface. SQLite specifics (PRAGMA statements, handle access) live behind
+// `SqliteDatabase` and are reached through plain SQL strings from services.
+class Database {
+ public:
+  Database() = default;
+  virtual ~Database();
+
+  Database(const Database&) = delete;
+  Database& operator=(const Database&) = delete;
+  Database(Database&&) noexcept;
+  Database& operator=(Database&&) noexcept;
+
+  // Opens (or replaces the current) database file. A missing file is created
+  // unless `read_only` is set, in which case SQLite reports an error.
+  virtual void open(const std::filesystem::path& path, bool read_only = false) = 0;
+
+  // Closes the connection if one is open. Safe to call repeatedly.
+  virtual void close() = 0;
+
+  [[nodiscard]] bool is_open() const noexcept { return is_open_; }
+  [[nodiscard]] const std::filesystem::path& path() const noexcept { return path_; }
+
+  // Runs one statement with positional bound parameters and returns its
+  // result set. Statements that only modify data yield an empty ResultSet.
+  // Throws DatabaseError on failure.
+  virtual ResultSet execute(const std::string& sql,
+                            const std::vector<SqlValue>& params = {}) = 0;
+
+  // Rows affected by the last data-modifying statement.
+  [[nodiscard]] long long changes() const noexcept { return changes_; }
+
+  // Transaction helpers built on top of execute().
+  void begin_transaction();
+  void commit_transaction();
+  void rollback_transaction();
+
+ protected:
+  // Used by implementations to record bookkeeping state.
+  void set_open(bool open);
+  void set_path(std::filesystem::path path);
+  void set_changes(long long changes);
+
+  bool is_open_ = false;
+  std::filesystem::path path_;
+  long long changes_ = 0;
+};
+
+// Factory for the SQLite backend; returns a concrete `Database`.
+[[nodiscard]] std::unique_ptr<Database> make_sqlite_database();
+
+}  // namespace dbexplorer::database

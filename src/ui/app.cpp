@@ -1,0 +1,1850 @@
+#include "dbexplorer/ui/app.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <numeric>
+#include <utility>
+
+#include <ftxui/component/component.hpp>
+#include <ftxui/component/screen_interactive.hpp>
+
+#include "dbexplorer/database/database_error.hpp"
+
+namespace dbexplorer::ui {
+
+namespace {
+
+constexpr int kSidebarWidth = 30;
+constexpr int kRowNumberWidth = 6;
+// Columns kept visible around the selection while scrolling horizontally.
+constexpr int kVisibleColumnWindow = 8;
+constexpr std::size_t kMinColumnWidth = 4;
+constexpr std::size_t kMaxColumnWidth = 48;
+// Terminal rows consumed by borders, the grid header, separators and the bar.
+constexpr int kChromeHeight = 7;
+constexpr int kHelpWidth = 60;
+constexpr std::size_t kHistoryVisible = 12;
+
+using ftxui::Element;
+using ftxui::Elements;
+
+// Truncates text to `width` UTF-8 characters and pads it so that every cell of
+// a column occupies exactly the same width.
+std::string fit_text(const std::string& text, std::size_t width, bool align_right) {
+  std::size_t end = 0;
+  std::size_t count = 0;
+  while (end < text.size() && count < width) {
+    const unsigned char c = static_cast<unsigned char>(text[end]);
+    std::size_t sequence = 1;
+    if ((c & 0xE0) == 0xC0) sequence = 2;
+    else if ((c & 0xF0) == 0xE0) sequence = 3;
+    else if ((c & 0xF8) == 0xF0) sequence = 4;
+    if (end + sequence > text.size()) break;
+    end += sequence;
+    ++count;
+  }
+
+  std::string out = text.substr(0, end);
+  if (count < width) {
+    const std::size_t padding = width - count;
+    out = align_right ? std::string(padding, ' ') + out
+                      : out + std::string(padding, ' ');
+  }
+  return out;
+}
+
+// Removes the last UTF-8 character before `position`.
+void erase_at(std::string& text, std::size_t position) {
+  if (position == 0 || position > text.size()) return;
+  std::size_t start = position - 1;
+  while (start > 0 && (static_cast<unsigned char>(text[start]) & 0xC0) == 0x80) --start;
+  text.erase(start, position - start);
+}
+
+std::string object_glyph(models::ObjectKind kind) {
+  switch (kind) {
+    case models::ObjectKind::Table:
+      return "T";
+    case models::ObjectKind::View:
+      return "V";
+    case models::ObjectKind::Index:
+      return "i";
+    case models::ObjectKind::Trigger:
+      return "t";
+  }
+  return "?";
+}
+
+bool column_is_numeric(const std::string& declared_type) {
+  if (declared_type.empty()) return false;
+  static const std::vector<std::string> kTypes{"INT", "REAL", "FLOA", "DOUB", "NUM", "DEC"};
+  std::string upper = declared_type;
+  std::transform(upper.begin(), upper.end(), upper.begin(), ::toupper);
+  for (const std::string& type : kTypes) {
+    if (upper.find(type) != std::string::npos) return true;
+  }
+  return false;
+}
+
+// Formats a duration with two decimals, without locale surprises.
+std::string format_milliseconds(double milliseconds) {
+  char buffer[32];
+  std::snprintf(buffer, sizeof(buffer), "%.2f", milliseconds);
+  return buffer;
+}
+
+// Drops the "SQL <statement>: " prefix so that status lines stay readable.
+std::string explain(const std::string& message) {
+  const std::string prefix = "SQL ";
+  if (message.rfind(prefix, 0) != 0) return message;
+  const std::size_t separator = message.find(": ");
+  if (separator == std::string::npos) return message;
+  return message.substr(separator + 2);
+}
+
+std::string plural(std::size_t count, const std::string& singular) {
+  return std::to_string(count) + " " + singular + (count == 1 ? "" : "s");
+}
+
+// Splits text into lines, preserving empty trailing lines.
+std::vector<std::string> split_lines(const std::string& text) {
+  std::vector<std::string> lines;
+  std::string line;
+  for (const char c : text) {
+    if (c == '\n') {
+      lines.push_back(line);
+      line.clear();
+    } else {
+      line += c;
+    }
+  }
+  lines.push_back(line);
+  return lines;
+}
+
+}  // namespace
+
+App::App(std::filesystem::path database_path, bool read_only) : read_only_(read_only) {
+  database_ = database::make_sqlite_database();
+  schema_service_ = std::make_unique<services::SchemaService>(*database_);
+  table_data_ = std::make_unique<services::TableDataService>(*database_);
+  query_service_ = std::make_unique<services::QueryService>(*database_);
+  editor_ = std::make_unique<services::DataEditor>(*database_, *schema_service_);
+  database_service_ = std::make_unique<services::DatabaseService>(*database_);
+  export_service_ = std::make_unique<services::ExportService>(*database_);
+  history_ = std::make_unique<services::QueryHistory>(services::QueryHistory::default_path());
+  history_->load();
+
+  database_->open(database_path, read_only);
+  refresh_objects();
+  if (!objects_.empty()) select_object(0);
+}
+
+App::~App() {
+  // A transaction left open by an unexpected exit would hold a write lock;
+  // roll it back explicitly instead of relying on process teardown.
+  if (editor_ != nullptr && editor_->in_transaction()) editor_->rollback();
+}
+
+// --- state helpers ---------------------------------------------------------
+
+void App::set_status(std::string message) { status_message_ = std::move(message); }
+
+bool App::has_selection() const {
+  return selected_object_ >= 0 &&
+         static_cast<std::size_t>(selected_object_) < objects_.size();
+}
+
+std::string App::status_text() const {
+  // The message goes first so that errors stay visible even on narrow
+  // terminals; the details follow behind it.
+  std::string text = " " + database_->path().filename().string() +
+                     (read_only_ ? " (read-only)" : "") + "  |  " + status_message_;
+  if (view_ == View::Editor) {
+    text += "SQL editor  |  ";
+    text += plural(query_statement_count_, "statement") + "  |  ";
+    if (query_executed_) {
+      text += format_milliseconds(query_elapsed_ms_) + " ms  |  ";
+      text += query_result_.total_rows > 0
+                  ? std::to_string(query_result_.total_rows) + " rows returned  |  "
+                  : std::to_string(query_changes_) + " rows changed  |  ";
+    }
+  } else if (has_selection()) {
+    text += objects_[static_cast<std::size_t>(selected_object_)].name + "  |  ";
+    if (editor_ != nullptr && editor_->has_pending_changes()) {
+      text += std::to_string(editor_->pending_count()) + " unsaved  |  ";
+    }
+    text += std::to_string(page_.total_rows) + " rows  |  ";
+    const long long pages = page_.page_size > 0
+                                ? (page_.total_rows + page_.page_size - 1) / page_.page_size
+                                : 1;
+    text += "page " + std::to_string(current_page_ + 1) + "/" +
+            std::to_string(std::max<long long>(1, pages)) + "  |  ";
+    if (sort_column_.has_value()) {
+      text += "sorted by " + *sort_column_ + " " +
+              (sort_direction_ == services::SortDirection::Descending ? "desc" : "asc") + "  |  ";
+    }
+    if (!filter_applied_.empty()) text += "filter: " + filter_applied_ + "  |  ";
+  }
+  return text;
+}
+
+// --- data loading ----------------------------------------------------------
+
+void App::refresh_objects() {
+  const int previous = selected_object_;
+  objects_ = schema_service_->list_all_objects();
+  schema_loaded_ = false;
+  if (objects_.empty()) {
+    selected_object_ = -1;
+    return;
+  }
+  selected_object_ =
+      (previous >= 0 && previous < static_cast<int>(objects_.size())) ? previous : 0;
+}
+
+void App::select_object(std::size_t index) {
+  if (index >= objects_.size()) return;
+  selected_object_ = static_cast<int>(index);
+  current_page_ = 0;
+  selected_row_ = 0;
+  selected_column_ = 0;
+  column_offset_ = 0;
+  schema_loaded_ = false;
+  schema_scroll_ = 0;
+  const auto& object = objects_[static_cast<std::size_t>(selected_object_)];
+  if (object.kind == models::ObjectKind::Table || object.kind == models::ObjectKind::View) {
+    row_identity_ = editor_->row_identity_column(object.name);
+    object_definition_.clear();
+    reload_page();
+  } else {
+    // Indexes and triggers have no rows: show their definition instead.
+    page_ = services::PageResult{};
+    row_identity_.reset();
+    selected_row_ = 0;
+    selected_column_ = 0;
+    try {
+      object_definition_ = database_service_->object_definition(object.name);
+      set_status("");
+    } catch (const database::DatabaseError& error) {
+      object_definition_.clear();
+      set_status(std::string{"Error: "} + explain(error.what()));
+    }
+  }
+}
+
+void App::reload_page() {
+  if (!has_selection()) {
+    page_ = services::PageResult{};
+    return;
+  }
+
+  services::PageRequest request;
+  request.table = objects_[static_cast<std::size_t>(selected_object_)].name;
+  request.page = current_page_;
+  request.page_size = page_sizes_[page_size_index_];
+  request.sort_column = sort_column_;
+  request.sort_direction = sort_direction_;
+  request.filter = filter_applied_;
+  try {
+    page_ = table_data_->fetch_page(request);
+    selected_row_ =
+        std::clamp(selected_row_, 0, std::max<int>(0, static_cast<int>(page_.rows.size()) - 1));
+    selected_column_ =
+        std::clamp(selected_column_, 0, std::max<int>(0, static_cast<int>(page_.columns.size()) - 1));
+    set_status("");
+  } catch (const database::DatabaseError& error) {
+    page_ = services::PageResult{};
+    set_status(std::string{"Error: "} + error.what());
+  }
+}
+
+void App::load_schema() {
+  if (!has_selection()) return;
+  try {
+    table_schema_ =
+        schema_service_->describe_table(objects_[static_cast<std::size_t>(selected_object_)].name);
+    schema_loaded_ = true;
+    schema_scroll_ = 0;
+  } catch (const database::DatabaseError& error) {
+    schema_loaded_ = false;
+    set_status(std::string{"Error: "} + error.what());
+  }
+}
+
+void App::execute_query() {
+  const auto outcome = query_service_->run(sql_buffer_);
+  query_statement_count_ = outcome.statement_count;
+  query_changes_ = outcome.changes;
+  query_elapsed_ms_ = outcome.elapsed_milliseconds;
+  query_errors_ = outcome.errors;
+  query_result_ = outcome.result;
+  query_executed_ = true;
+
+  if (outcome.failed()) {
+    set_status("Query failed: " + explain(query_errors_.front()));
+    return;
+  }
+  history_->append(sql_buffer_);
+  set_status(query_result_.total_rows > 0
+                 ? std::to_string(query_result_.total_rows) + " rows in " +
+                       format_milliseconds(outcome.elapsed_milliseconds) + " ms"
+                 : std::to_string(query_changes_) + " rows changed in " +
+                       format_milliseconds(outcome.elapsed_milliseconds) + " ms");
+}
+
+// --- navigation ------------------------------------------------------------
+
+void App::move_object_selection(int delta) {
+  if (objects_.empty()) return;
+  const int next = std::clamp(selected_object_ + delta, 0,
+                              static_cast<int>(objects_.size()) - 1);
+  if (next == selected_object_) return;
+  select_object(static_cast<std::size_t>(next));
+}
+
+void App::move_row_selection(int delta) {
+  if (page_.rows.empty()) return;
+  selected_row_ = std::clamp(selected_row_ + delta, 0, static_cast<int>(page_.rows.size()) - 1);
+}
+
+void App::move_column_selection(int delta) {
+  if (page_.columns.empty()) return;
+  selected_column_ =
+      std::clamp(selected_column_ + delta, 0, static_cast<int>(page_.columns.size()) - 1);
+  // Keep the selection inside the horizontally scrolled window.
+  if (selected_column_ < column_offset_) column_offset_ = selected_column_;
+  if (selected_column_ >= column_offset_ + kVisibleColumnWindow) {
+    column_offset_ = selected_column_ - kVisibleColumnWindow + 1;
+  }
+  column_offset_ = std::clamp(column_offset_, 0,
+                              std::max(0, static_cast<int>(page_.columns.size()) - 1));
+}
+
+void App::scroll_columns(int delta) {
+  if (page_.columns.empty()) return;
+  column_offset_ = std::clamp(column_offset_ + delta, 0,
+                              std::max(0, static_cast<int>(page_.columns.size()) - 1));
+}
+
+void App::change_page(int delta) {
+  const long long page_size = page_sizes_[page_size_index_];
+  const long long pages = page_size > 0 ? (page_.total_rows + page_size - 1) / page_size : 1;
+  const long long next = std::clamp(current_page_ + delta, 0LL, std::max<long long>(0, pages - 1));
+  if (next == current_page_) return;
+  current_page_ = next;
+  selected_row_ = 0;
+  reload_page();
+}
+
+void App::goto_first_or_last_page(bool last) {
+  const long long page_size = page_sizes_[page_size_index_];
+  const long long pages = page_size > 0 ? (page_.total_rows + page_size - 1) / page_size : 1;
+  const long long target = last ? std::max<long long>(0, pages - 1) : 0;
+  if (target == current_page_) return;
+  current_page_ = target;
+  selected_row_ = 0;
+  reload_page();
+}
+
+void App::change_page_size(int delta) {
+  const long next = static_cast<long>(page_size_index_) + delta;
+  if (next < 0 || static_cast<std::size_t>(next) >= page_sizes_.size()) return;
+  page_size_index_ = static_cast<std::size_t>(next);
+  current_page_ = 0;
+  selected_row_ = 0;
+  reload_page();
+  set_status("Page size: " + std::to_string(page_sizes_[page_size_index_]));
+}
+
+void App::cycle_sort() {
+  if (page_.columns.empty() || selected_column_ < 0) return;
+  const std::string column = page_.columns[static_cast<std::size_t>(selected_column_)].name;
+  if (!sort_column_.has_value() || *sort_column_ != column) {
+    sort_column_ = column;
+    sort_direction_ = services::SortDirection::Ascending;
+  } else if (sort_direction_ == services::SortDirection::Ascending) {
+    sort_direction_ = services::SortDirection::Descending;
+  } else {
+    sort_column_.reset();
+  }
+  current_page_ = 0;
+  selected_row_ = 0;
+  reload_page();
+}
+
+void App::apply_filter() {
+  filter_applied_ = filter_draft_;
+  current_page_ = 0;
+  selected_row_ = 0;
+  overlay_ = Overlay::None;
+  reload_page();
+}
+
+// --- SQL editor cursor -----------------------------------------------------
+
+std::size_t App::cursor_line() const {
+  return static_cast<std::size_t>(
+      std::count(sql_buffer_.begin(), sql_buffer_.begin() +
+                                        static_cast<std::ptrdiff_t>(sql_cursor_), '\n'));
+}
+
+std::size_t App::cursor_column() const {
+  const std::size_t line = cursor_line();
+  const std::size_t line_start = sql_buffer_.find_last_of('\n', line == 0 ? 0 : line - 1);
+  const std::size_t from = line == 0 ? 0 : line_start + 1;
+  return sql_cursor_ - from;
+}
+
+void App::move_cursor(int delta) {
+  const long next = static_cast<long>(sql_cursor_) + delta;
+  sql_cursor_ = static_cast<std::size_t>(std::clamp<long>(next, 0,
+                                                           static_cast<long>(sql_buffer_.size())));
+}
+
+void App::move_cursor_line(int delta) {
+  const auto lines = split_lines(sql_buffer_);
+  const long line = static_cast<long>(cursor_line()) + delta;
+  const long target = std::clamp(line, 0L, static_cast<long>(lines.size()) - 1);
+  std::size_t offset = 0;
+  for (std::size_t i = 0; i < lines.size(); ++i) {
+    if (static_cast<long>(i) == target) break;
+    offset += lines[i].size() + 1;  // + newline
+  }
+  // Stay inside the target line.
+  const std::size_t column = std::min(cursor_column(), lines[static_cast<std::size_t>(target)].size());
+  sql_cursor_ = std::min(offset + column, sql_buffer_.size());
+}
+
+void App::insert_at_cursor(std::string text) {
+  sql_buffer_.insert(sql_cursor_, text);
+  sql_cursor_ += text.size();
+}
+
+void App::erase_at_cursor() {
+  if (sql_cursor_ == 0) return;
+  erase_at(sql_buffer_, sql_cursor_);
+  move_cursor(-1);
+}
+
+void App::load_history_entry(std::size_t index) {
+  const auto& entries = history_->entries();
+  if (index >= entries.size()) return;
+  sql_buffer_ = entries[index].sql;
+  sql_cursor_ = sql_buffer_.size();
+  overlay_ = Overlay::None;
+  set_status("Loaded from history");
+}
+
+
+// --- data editing ----------------------------------------------------------
+
+namespace {
+// Position of `column` inside the current result columns; 0 when it is missing
+// (the identity column is always part of the page in practice).
+std::size_t identity_index_of(const services::PageResult& page, const std::string& column) {
+  for (std::size_t i = 0; i < page.columns.size(); ++i) {
+    if (page.columns[i].name == column) return i;
+  }
+  return 0;
+}
+}  // namespace
+
+std::string App::current_table() const {
+  if (!has_selection()) return {};
+  return objects_[static_cast<std::size_t>(selected_object_)].name;
+}
+
+bool App::selection_is_data_bearing() const {
+  if (!has_selection()) return false;
+  const auto kind = objects_[static_cast<std::size_t>(selected_object_)].kind;
+  return kind == models::ObjectKind::Table || kind == models::ObjectKind::View;
+}
+
+void App::load_database_info() {
+  try {
+    database_stats_ = database_service_->collect();
+    database_info_loaded_ = true;
+    view_ = View::DatabaseInfo;
+    set_status("");
+  } catch (const database::DatabaseError& error) {
+    database_info_loaded_ = false;
+    set_status(std::string{"Error: "} + explain(error.what()));
+  }
+}
+
+void App::inspect_selected_value() {
+  if (page_.rows.empty() || selected_row_ < 0) return;
+  if (selected_column_ < 0 ||
+      static_cast<std::size_t>(selected_column_) >= page_.columns.size()) return;
+  const auto& row = page_.row(static_cast<std::size_t>(selected_row_));
+  if (static_cast<std::size_t>(selected_column_) >= row.size()) return;
+  const auto& value = row[static_cast<std::size_t>(selected_column_)];
+  inspector_text_ = page_.columns[static_cast<std::size_t>(selected_column_)].name + ":\n" +
+                    (value.is_null() ? std::string{"NULL"} : value.to_display_string());
+  overlay_ = Overlay::Inspect;
+}
+
+bool App::editing_allowed() const {
+  if (read_only_) return false;
+  if (!database_->is_open()) return false;
+  return has_selection();
+}
+
+void App::edit_selected_cell() {
+  if (read_only_) {
+    set_status("Database is open read-only");
+    return;
+  }
+  if (!editing_allowed()) {
+    set_status("No table selected");
+    return;
+  }
+  if (!row_identity_.has_value()) {
+    set_status("Table has no primary key: cells cannot be edited safely");
+    return;
+  }
+  if (selected_row_ < 0 || selected_row_ >= static_cast<int>(page_.rows.size())) return;
+  const auto& row = page_.row(static_cast<std::size_t>(selected_row_));
+  if (selected_column_ < 0 ||
+      static_cast<std::size_t>(selected_column_) >= row.size()) return;
+
+  const std::string column = page_.columns[static_cast<std::size_t>(selected_column_)].name;
+  const auto value = row[static_cast<std::size_t>(selected_column_)];
+  const std::string initial =
+      value.is_null() ? std::string{} : value.to_display_string();
+  open_prompt(PromptMode::EditCell, "Value of " + column + " (empty = NULL)", initial);
+}
+
+void App::insert_row() {
+  if (read_only_) {
+    set_status("Database is open read-only");
+    return;
+  }
+  if (!editing_allowed()) {
+    set_status("No table selected");
+    return;
+  }
+  const auto table = current_table();
+  std::vector<database::SqlValue> values(page_.columns.size());
+  try {
+    editor_->insert_row(table, values);
+    reload_page();
+    selected_row_ = static_cast<int>(page_.rows.size()) - 1;
+    set_status("New row added - press F4 to fill in the cells, Ctrl+S to commit");
+  } catch (const database::DatabaseError& error) {
+    editor_->rollback();
+    set_status(std::string{"Insert failed: "} + explain(error.what()));
+  }
+}
+
+void App::delete_selected_row() {
+  if (read_only_) {
+    set_status("Database is open read-only");
+    return;
+  }
+  if (!editing_allowed()) return;
+  if (!row_identity_.has_value()) {
+    set_status("Table has no primary key: rows cannot be deleted safely");
+    return;
+  }
+  if (page_.rows.empty()) return;
+  const auto& row = page_.row(static_cast<std::size_t>(selected_row_));
+  const std::size_t index = page_.columns.size() - 1;
+  if (index >= row.size()) return;
+
+  std::string label = "row #" + std::to_string(selected_row_ + 1);
+  for (std::size_t column = 0; column < std::min<std::size_t>(row.size(), 3); ++column) {
+    label += " [" + row[column].to_display_string() + "]";
+  }
+  ask_confirm("Delete " + label + " from " + current_table() + "?",
+              ConfirmAction::DeleteRow);
+}
+
+void App::commit_changes() {
+  if (read_only_) {
+    set_status("Database is open read-only");
+    return;
+  }
+  if (!editor_->has_pending_changes()) {
+    set_status("Nothing to save");
+    return;
+  }
+  try {
+    const std::size_t count = editor_->pending_count();
+    editor_->commit();
+    reload_page();
+    set_status("Saved " + std::to_string(count) + " change(s)");
+  } catch (const database::DatabaseError& error) {
+    set_status(std::string{"Save failed: "} + explain(error.what()));
+  }
+}
+
+void App::rollback_changes() {
+  if (!editor_->in_transaction()) {
+    set_status("Nothing to roll back");
+    return;
+  }
+  editor_->rollback();
+  reload_page();
+  set_status("Changes rolled back");
+}
+
+void App::request_exit() {
+  if (editor_->has_pending_changes()) {
+    ask_confirm("Quit with " + std::to_string(editor_->pending_count()) +
+                    " unsaved change(s)? y = commit, n = discard",
+                ConfirmAction::QuitWithPendingChanges);
+    return;
+  }
+  exit_requested_ = true;
+}
+
+void App::open_prompt(PromptMode mode, std::string label, std::string initial) {
+  prompt_mode_ = mode;
+  prompt_label_ = std::move(label);
+  prompt_draft_ = std::move(initial);
+  overlay_ = Overlay::Prompt;
+}
+
+void App::ask_confirm(std::string message, ConfirmAction action) {
+  confirm_message_ = std::move(message);
+  confirm_action_ = action;
+  overlay_ = Overlay::Confirm;
+}
+
+void App::open_export_menu() {
+  export_selection_ = 0;
+  overlay_ = Overlay::Export;
+}
+
+void App::run_export(int selection) {
+  if (!has_selection()) {
+    overlay_ = Overlay::None;
+    set_status("No table selected");
+    return;
+  }
+  const auto table = current_table();
+  std::string suggested = std::filesystem::current_path().string() + "/" + table;
+  if (selection == 0) {
+    suggested += "_page.csv";
+    open_prompt(PromptMode::ExportTarget, "CSV destination for the visible page", suggested);
+    export_selection_ = selection;
+    return;
+  }
+  if (selection == 1) {
+    suggested += "_page.json";
+    open_prompt(PromptMode::ExportTarget, "JSON destination for the visible page", suggested);
+    export_selection_ = selection;
+    return;
+  }
+  suggested += ".csv";
+  open_prompt(PromptMode::ExportTarget, "CSV destination for the whole table", suggested);
+  export_selection_ = selection;
+}
+
+void App::import_csv(const std::filesystem::path& source) {
+  if (read_only_) {
+    set_status("Database is open read-only");
+    return;
+  }
+  if (!has_selection()) {
+    set_status("No table selected");
+    return;
+  }
+  const auto result = export_service_->csv_to_table(current_table(), source);
+  if (result.warnings.empty()) {
+    reload_page();
+    set_status("Imported " + std::to_string(result.rows) + " row(s)");
+    return;
+  }
+  reload_page();
+  set_status("Import: " + std::to_string(result.rows) + " row(s), " +
+             std::to_string(result.warnings.size()) + " warning(s): " + result.warnings.front());
+}
+
+void App::submit_prompt() {
+  const PromptMode mode = prompt_mode_;
+  const std::string text = prompt_draft_;
+  overlay_ = Overlay::None;
+  prompt_mode_ = PromptMode::None;
+
+  switch (mode) {
+    case PromptMode::Filter:
+      filter_draft_ = text;
+      apply_filter();
+      return;
+    case PromptMode::EditCell: {
+      if (!row_identity_.has_value() || selected_row_ < 0) return;
+      const auto& row = page_.row(static_cast<std::size_t>(selected_row_));
+      if (selected_column_ < 0 ||
+          static_cast<std::size_t>(selected_column_) >= row.size()) return;
+      const std::string column = page_.columns[static_cast<std::size_t>(selected_column_)].name;
+      const auto identity = row_identity_.value_or(std::string{});
+      const std::size_t identity_index = identity_index_of(page_, identity);
+      database::SqlValue value = text.empty() ? database::SqlValue{}
+                                              : database::SqlValue{text};
+      try {
+        editor_->update_value(current_table(), identity, row[identity_index], column, value);
+        reload_page();
+        set_status("Cell updated - Ctrl+S to commit, Ctrl+Z to discard");
+      } catch (const database::DatabaseError& error) {
+        set_status(std::string{"Update failed: "} + explain(error.what()));
+      }
+      return;
+    }
+    case PromptMode::ImportCsv:
+      import_csv(std::filesystem::path{text});
+      return;
+    case PromptMode::ExportTarget: {
+      const auto page = page_;
+      services::TransferResult result;
+      const std::filesystem::path target{text};
+      if (export_selection_ == 0) result = export_service_->write_csv(page, target);
+      else if (export_selection_ == 1) result = export_service_->write_json(page, target);
+      else result = export_service_->table_to_csv(current_table(), target);
+      if (result.warnings.empty()) {
+        set_status("Exported " + std::to_string(result.rows) + " row(s) to " +
+                   target.filename().string());
+      } else {
+        set_status("Export failed: " + result.warnings.front());
+      }
+      return;
+    }
+    case PromptMode::None:
+      return;
+  }
+}
+
+void App::submit_confirm(bool accept) {
+  const ConfirmAction action = confirm_action_;
+  overlay_ = Overlay::None;
+  confirm_message_.clear();
+
+  switch (action) {
+    case ConfirmAction::DeleteRow:
+      if (accept) {
+        // The row to delete was captured when the dialog was opened.
+        if (!row_identity_.has_value() || page_.rows.empty() || selected_row_ < 0) return;
+        const auto& row = page_.row(static_cast<std::size_t>(selected_row_));
+        const std::size_t identity_index =
+            identity_index_of(page_, row_identity_.value_or(std::string{}));
+        try {
+          editor_->delete_row(current_table(), row_identity_.value_or(std::string{}),
+                              row[identity_index]);
+          selected_row_ = std::clamp(selected_row_, 0,
+                                     std::max<int>(0, static_cast<int>(page_.rows.size()) - 2));
+          reload_page();
+          set_status("Row deleted - Ctrl+S to commit, Ctrl+Z to discard");
+        } catch (const database::DatabaseError& error) {
+          set_status(std::string{"Delete failed: "} + explain(error.what()));
+        }
+      }
+      return;
+    case ConfirmAction::RollbackChanges:
+      if (accept) rollback_changes();
+      return;
+    case ConfirmAction::QuitWithPendingChanges:
+      if (accept) commit_changes();
+      else rollback_changes();
+      exit_requested_ = true;
+      return;
+  }
+}
+
+// --- rendering -------------------------------------------------------------
+
+std::vector<std::size_t> App::compute_column_widths(const services::PageResult& data) const {
+  const int separators = static_cast<int>(data.columns.size()) + 1;
+  int available = term_width_ - kSidebarWidth - 6 - kRowNumberWidth - separators;
+  if (view_ == View::Editor) available = term_width_ - 6 - kRowNumberWidth - separators;
+  available = std::max(available, static_cast<int>(kMinColumnWidth));
+
+  std::vector<std::size_t> widths(data.columns.size(), kMinColumnWidth);
+  for (std::size_t column = 0; column < data.columns.size(); ++column) {
+    std::size_t width = data.columns[column].name.size();
+    for (const auto& row : data.rows) {
+      if (column >= row.size()) continue;
+      width = std::max(width, row[column].to_display_string().size());
+    }
+    widths[column] = std::clamp(width, kMinColumnWidth, kMaxColumnWidth);
+  }
+
+  auto total = std::accumulate(widths.begin(), widths.end(), std::size_t{0});
+  while (static_cast<int>(total) > available) {
+    const auto widest = std::max_element(widths.begin(), widths.end());
+    if (widest == widths.end() || *widest <= kMinColumnWidth) break;
+    total -= *widest - kMinColumnWidth;
+    *widest = kMinColumnWidth;
+  }
+  return widths;
+}
+
+ftxui::Element App::render_sidebar() const {
+  Elements entries;
+  entries.push_back(ftxui::text(fit_text("DATABASE OBJECTS", kSidebarWidth - 4, false)) |
+                    ftxui::bold | ftxui::color(ftxui::Color::Cyan));
+
+  const int visible = std::max(1, term_height_ - kChromeHeight - 2);
+  int first = 0;
+  if (selected_object_ >= visible) first = selected_object_ - visible + 1;
+  const int last = std::min<int>(static_cast<int>(objects_.size()), first + visible);
+
+  for (int i = first; i < last; ++i) {
+    const auto& object = objects_[static_cast<std::size_t>(i)];
+    const bool active = i == selected_object_;
+    const bool focused = active_panel_ == Panel::Structure;
+    const std::string label =
+        fit_text(object_glyph(object.kind) + " " + object.name, kSidebarWidth - 4, false);
+    Element line = ftxui::text(label);
+    if (active) {
+      line = line | ftxui::bold |
+             (focused ? ftxui::bgcolor(ftxui::Color::Blue) | ftxui::color(ftxui::Color::White)
+                      : ftxui::bgcolor(ftxui::Color::GrayDark));
+    }
+    entries.push_back(line);
+  }
+  for (int i = last; i < first + visible; ++i) entries.push_back(ftxui::text(""));
+
+  Element panel = ftxui::vbox(std::move(entries)) | ftxui::borderLight;
+  if (active_panel_ == Panel::Structure) panel = panel | ftxui::focus;
+  return panel | ftxui::size(ftxui::WIDTH, ftxui::EQUAL, kSidebarWidth);
+}
+
+ftxui::Element App::render_grid_header(
+    const services::PageResult& data, const std::vector<std::size_t>& widths,
+    const std::optional<std::string>& sort_column,
+    services::SortDirection sort_direction) const {
+  Elements cells;
+  cells.push_back(ftxui::text(fit_text("#", kRowNumberWidth, true) + " ") | ftxui::bold |
+                  ftxui::color(ftxui::Color::White));
+
+  for (std::size_t column = 0; column < data.columns.size(); ++column) {
+    const bool active = static_cast<int>(column) == selected_column_;
+    const bool sorted = sort_column.has_value() && *sort_column == data.columns[column].name;
+    std::string label = data.columns[column].name;
+    if (sorted) label += sort_direction == services::SortDirection::Descending ? " v" : " ^";
+
+    Element cell = ftxui::text(" " + fit_text(label, widths[column], false)) | ftxui::bold;
+    cell = active ? cell | ftxui::color(ftxui::Color::Black) |
+                        ftxui::bgcolor(ftxui::Color::Cyan) | ftxui::underlined
+                  : cell | ftxui::color(ftxui::Color::CyanLight);
+    cells.push_back(cell);
+  }
+  return ftxui::hbox(std::move(cells));
+}
+
+ftxui::Element App::render_grid_row(
+    const services::PageResult& data, const std::vector<std::size_t>& widths,
+    std::size_t row_index, long long first_row_number, int selected_row, int selected_column,
+    bool highlight_column) const {
+  const auto& row = data.row(row_index);
+  const bool selected = static_cast<int>(row_index) == selected_row;
+
+  Elements cells;
+  const std::string row_number = std::to_string(first_row_number + static_cast<long long>(row_index));
+  cells.push_back(ftxui::text(fit_text(row_number, kRowNumberWidth, true) + " ") | ftxui::dim);
+
+  for (std::size_t column = column_offset_; column < widths.size() && column < row.size();
+       ++column) {
+    const auto& value = row[column];
+    const bool numeric = column_is_numeric(data.columns[column].declared_type);
+    Element cell =
+        ftxui::text(" " + fit_text(value.to_display_string(), widths[column], numeric));
+
+    switch (value.type()) {
+      case database::SqlType::Null:
+        cell = cell | ftxui::dim | ftxui::color(ftxui::Color::GrayDark);
+        break;
+      case database::SqlType::Integer:
+      case database::SqlType::Real:
+        cell = cell | ftxui::color(ftxui::Color::CyanLight);
+        break;
+      case database::SqlType::Blob:
+        cell = cell | ftxui::color(ftxui::Color::MagentaLight);
+        break;
+      case database::SqlType::Text:
+        break;
+    }
+
+    if (selected) cell = cell | ftxui::bgcolor(ftxui::Color::Blue);
+    if (highlight_column && static_cast<int>(column) == selected_column) {
+      cell = cell | ftxui::bold | ftxui::color(ftxui::Color::White);
+    }
+    cells.push_back(cell);
+  }
+
+  Element line = ftxui::hbox(std::move(cells));
+  return selected ? line | ftxui::bgcolor(ftxui::Color::Blue) : line;
+}
+
+ftxui::Element App::render_grid(const services::PageResult& data, const std::string& title,
+                                int selected_row, int selected_column,
+                                const std::optional<std::string>& sort_column,
+                                services::SortDirection sort_direction, bool focused) const {
+  if (data.columns.empty()) {
+    Element panel = ftxui::vbox({
+                        ftxui::text(title) | ftxui::bold,
+                        ftxui::separatorLight(),
+                        ftxui::vbox({ftxui::text(" No rows to display ")}) | ftxui::flex,
+                    }) |
+                    ftxui::borderLight;
+    if (focused) panel = panel | ftxui::focus;
+    return panel | ftxui::flex;
+  }
+
+  const std::vector<std::size_t> widths = compute_column_widths(data);
+  const int visible = std::max(1, term_height_ - kChromeHeight);
+  int first = 0;
+  if (selected_row >= visible) first = selected_row - visible + 1;
+  const int last = std::min<int>(static_cast<int>(data.rows.size()), first + visible);
+
+  Elements lines;
+  lines.push_back(render_grid_header(data, widths, sort_column, sort_direction));
+  lines.push_back(ftxui::separatorLight());
+  const long long base = data.page_size > 0 ? data.page * data.page_size : 0;
+  for (int i = first; i < last; ++i) {
+    lines.push_back(render_grid_row(data, widths, static_cast<std::size_t>(i), base, selected_row,
+                                    selected_column, focused));
+  }
+  for (int i = last; i < first + visible; ++i) lines.push_back(ftxui::text(""));
+
+  Element panel = ftxui::vbox({
+                      ftxui::text(title) | ftxui::bold,
+                      ftxui::separatorLight(),
+                      ftxui::vbox(std::move(lines)) | ftxui::flex,
+                  }) |
+                  ftxui::borderLight;
+  if (focused) panel = panel | ftxui::focus;
+  return panel | ftxui::flex;
+}
+
+ftxui::Element App::render_database_info() const {
+  auto row = [](const std::string& label, const std::string& value) {
+    return ftxui::hbox({
+        ftxui::text("  " + fit_text(label, 26, false)) | ftxui::color(ftxui::Color::Cyan),
+        ftxui::text(value) | ftxui::bold,
+    });
+  };
+  const auto& stats = database_stats_;
+  auto bytes = [](std::uintmax_t size) {
+    if (size < 1024) return std::to_string(size) + " B";
+    if (size < 1024 * 1024) return std::to_string(size / 1024) + " KiB";
+    return std::to_string(size / (1024 * 1024)) + " MiB";
+  };
+
+  Elements lines;
+  lines.push_back(row("File", database_->path().string()));
+  lines.push_back(row("Size", bytes(stats.file_size_bytes)));
+  lines.push_back(row("Page size", std::to_string(stats.page_size) + " bytes"));
+  lines.push_back(row("Pages", std::to_string(stats.page_count)));
+  lines.push_back(row("Free pages", std::to_string(stats.freelist_count)));
+  lines.push_back(ftxui::separatorLight());
+  lines.push_back(row("Tables", std::to_string(stats.table_count)));
+  lines.push_back(row("Views", std::to_string(stats.view_count)));
+  lines.push_back(row("Indexes", std::to_string(stats.index_count)));
+  lines.push_back(row("Triggers", std::to_string(stats.trigger_count)));
+  lines.push_back(row("Foreign keys", std::to_string(stats.foreign_key_count)));
+  lines.push_back(ftxui::separatorLight());
+  Element integrity = ftxui::text("  OK") | ftxui::bold | ftxui::color(ftxui::Color::Green);
+  if (stats.integrity != "ok") {
+    integrity = ftxui::text("  " + stats.integrity) | ftxui::bold |
+                ftxui::color(ftxui::Color::RedLight);
+  }
+  lines.push_back(ftxui::hbox({
+      ftxui::text("  Integrity") | ftxui::color(ftxui::Color::Cyan),
+      integrity,
+  }));
+  lines.push_back(ftxui::separatorLight());
+  lines.push_back(ftxui::text("  ROWS PER TABLE ") | ftxui::bold);
+  for (const auto& [table, rows] : stats.table_rows) {
+    lines.push_back(ftxui::hbox({
+        ftxui::text("  " + fit_text(table, 26, false)),
+        ftxui::text(rows < 0 ? std::string{"unreadable"} : std::to_string(rows)),
+    }));
+  }
+  lines.push_back(ftxui::separatorLight());
+  lines.push_back(ftxui::text(" F9 / Esc back ") | ftxui::dim);
+
+  Element panel = ftxui::vbox({
+                      ftxui::text(" Database information ") | ftxui::bold,
+                      ftxui::vbox(std::move(lines)) | ftxui::flex,
+                  }) |
+                  ftxui::borderLight | ftxui::focus;
+  return panel | ftxui::flex;
+}
+
+ftxui::Element App::render_inspector() const {
+  const auto lines = split_lines(inspector_text_);
+  Elements body;
+  for (const std::string& line : lines) {
+    body.push_back(ftxui::text(" " + line));
+  }
+  ftxui::Element box = ftxui::vbox({
+                           ftxui::text(" Full value ") | ftxui::bold |
+                               ftxui::color(ftxui::Color::Yellow),
+                           ftxui::separatorLight(),
+                           ftxui::vbox(std::move(body)) | ftxui::flex,
+                       }) |
+                       ftxui::borderDouble | ftxui::size(ftxui::WIDTH, ftxui::EQUAL,
+                                                         term_width_ - 10);
+  return ftxui::dbox({ftxui::filler(), box, ftxui::filler()});
+}
+
+ftxui::Element App::render_browser() const {
+  if (!object_definition_.empty()) {
+    Elements lines;
+    for (const std::string& line : split_lines(object_definition_)) {
+      lines.push_back(ftxui::text(" " + line));
+    }
+    Element panel = ftxui::vbox({
+                        ftxui::text(" Definition of " +
+                                    (has_selection()
+                                         ? objects_[static_cast<std::size_t>(selected_object_)].name
+                                         : std::string{})) |
+                            ftxui::bold,
+                        ftxui::separatorLight(),
+                        ftxui::vbox(std::move(lines)) | ftxui::flex,
+                    }) |
+                    ftxui::borderLight;
+    if (active_panel_ == Panel::Data) panel = panel | ftxui::focus;
+    return panel | ftxui::flex;
+  }
+  if (!has_selection()) {
+    Element panel = ftxui::vbox({
+                        ftxui::text(" This database has no tables yet "),
+                        ftxui::text(" Press F2 to open the SQL editor and create one ") |
+                            ftxui::dim,
+                    }) |
+                    ftxui::borderLight;
+    if (active_panel_ == Panel::Data) panel = panel | ftxui::focus;
+    return panel | ftxui::flex;
+  }
+
+  std::string title = " " + objects_[static_cast<std::size_t>(selected_object_)].name +
+                      "  (" + std::to_string(page_.total_rows) + " rows)";
+  if (!filter_applied_.empty()) title += "  [filtered]";
+  return render_grid(page_, title, selected_row_, selected_column_, sort_column_,
+                     sort_direction_, active_panel_ == Panel::Data);
+}
+
+ftxui::Element App::render_editor() const {
+  // --- editor pane ---------------------------------------------------------
+  const auto lines = split_lines(sql_buffer_);
+  const std::size_t cursor_line_index = cursor_line();
+  const std::size_t cursor_column_index = cursor_column();
+
+  const int editor_height = std::max(4, term_height_ / 3);
+  int first_line = 0;
+  if (static_cast<int>(cursor_line_index) >= editor_height) {
+    first_line = static_cast<int>(cursor_line_index) - editor_height + 1;
+  }
+
+  Elements editor_lines;
+  for (std::size_t i = first_line; i < lines.size() && editor_lines.size() <
+                                                   static_cast<std::size_t>(editor_height); ++i) {
+    Element line;
+    if (i == cursor_line_index) {
+      const std::string text = lines[i];
+      const std::size_t column = std::min(cursor_column_index, text.size());
+      Element before = ftxui::text(text.substr(0, column));
+      Element cursor_cell = text.empty() || column >= text.size()
+                                ? ftxui::text(" ")
+                                : ftxui::text(text.substr(column, 1));
+      Element after = ftxui::text(text.substr(std::min(column + 1, text.size())));
+      line = ftxui::hbox({before, cursor_cell | ftxui::bgcolor(ftxui::Color::Cyan) | ftxui::bold,
+                          after});
+    } else {
+      line = ftxui::text(lines[i]);
+    }
+    editor_lines.push_back(line);
+  }
+  for (std::size_t i = editor_lines.size();
+       i < static_cast<std::size_t>(editor_height); ++i) {
+    editor_lines.push_back(ftxui::text(""));
+  }
+
+  Element editor_pane = ftxui::vbox({
+                            ftxui::text(" SQL editor  (" + std::to_string(lines.size()) +
+                                        " lines)   Ctrl+E execute | F8 history | Esc back ") |
+                                ftxui::bold | ftxui::color(ftxui::Color::Yellow),
+                            ftxui::separatorLight(),
+                            ftxui::vbox(std::move(editor_lines)) | ftxui::flex,
+                        }) |
+                        ftxui::borderLight | ftxui::size(ftxui::HEIGHT, ftxui::EQUAL,
+                                                         editor_height + 2);
+
+  // --- results pane --------------------------------------------------------
+  Element results;
+  if (!query_executed_) {
+    results = ftxui::vbox({
+                  ftxui::text(" Results ") | ftxui::bold,
+                  ftxui::separatorLight(),
+                  ftxui::vbox({ftxui::text(" Press Ctrl+E to run the statement above ")}) |
+                      ftxui::flex,
+              }) |
+              ftxui::borderLight;
+  } else {
+    std::string title = " Results (" + std::to_string(query_result_.total_rows) +
+                        (query_result_.total_rows == 1 ? " row, " : " rows, ") +
+                        format_milliseconds(query_elapsed_ms_) + " ms)";
+    if (query_changes_ > 0 && query_result_.total_rows == 0) {
+      title = " Results (" + std::to_string(query_changes_) + " rows changed, " +
+              format_milliseconds(query_elapsed_ms_) + " ms)";
+    }
+    results = render_grid(query_result_, title, -1, -1, std::nullopt,
+                          services::SortDirection::Ascending, false);
+  }
+
+  Elements panes;
+  panes.push_back(editor_pane);
+  if (!query_errors_.empty()) {
+    Elements errors;
+    for (const std::string& error : query_errors_) {
+      errors.push_back(ftxui::text(" " + error) | ftxui::color(ftxui::Color::RedLight));
+    }
+    panes.push_back(ftxui::vbox(std::move(errors)) | ftxui::borderLight |
+                    ftxui::size(ftxui::HEIGHT, ftxui::EQUAL,
+                                static_cast<int>(query_errors_.size()) + 2));
+  }
+  panes.push_back(results);
+  return ftxui::vbox(std::move(panes)) | ftxui::flex;
+}
+
+ftxui::Element App::render_history_overlay() const {
+  const auto& entries = history_->entries();
+  Elements lines;
+  lines.push_back(ftxui::text(" Query history  (most recent last) ") | ftxui::bold |
+                  ftxui::color(ftxui::Color::Yellow));
+  lines.push_back(ftxui::separatorLight());
+
+  if (entries.empty()) {
+    lines.push_back(ftxui::text(" No queries recorded yet ") | ftxui::dim);
+  } else {
+    const int selected = std::clamp(history_selection_, 0, static_cast<int>(entries.size()) - 1);
+    const int first = std::max(0, selected - static_cast<int>(kHistoryVisible) + 1);
+    for (std::size_t i = static_cast<std::size_t>(first); i < entries.size(); ++i) {
+      const auto& entry = entries[i];
+      std::string label = entry.sql;
+      if (label.size() > 70) label = label.substr(0, 67) + "...";
+      const std::string first_line = label.find('\n') == std::string::npos
+                                         ? label
+                                         : label.substr(0, label.find('\n'));
+      Element line = ftxui::text(" " + fit_text(entry.timestamp, 20, false) + " " + first_line);
+      if (static_cast<int>(i) == selected) {
+        line = line | ftxui::bold | ftxui::bgcolor(ftxui::Color::Blue) |
+               ftxui::color(ftxui::Color::White);
+      }
+      lines.push_back(line);
+    }
+  }
+  lines.push_back(ftxui::separatorLight());
+  lines.push_back(ftxui::text(" Enter load | Up/Down select | Esc close ") | ftxui::dim);
+
+  Element box = ftxui::vbox(std::move(lines)) | ftxui::borderDouble |
+                ftxui::size(ftxui::WIDTH, ftxui::EQUAL, term_width_ - 4);
+  return ftxui::dbox({ftxui::filler(), box, ftxui::filler()});
+}
+
+ftxui::Element App::render_schema() {
+  if (!schema_loaded_) {
+    Element panel = ftxui::vbox({ftxui::text(" No structure available ")}) | ftxui::borderLight;
+    return panel | ftxui::flex;
+  }
+
+  Elements lines;
+  lines.push_back(ftxui::text(" COLUMNS ") | ftxui::bold | ftxui::color(ftxui::Color::Cyan));
+  lines.push_back(ftxui::text("    name                      type           flags"));
+
+  for (const auto& column : table_schema_.columns) {
+    std::string flags;
+    if (column.primary_key) {
+      flags += "PK" + (column.primary_key_position > 1
+                           ? std::to_string(column.primary_key_position)
+                           : std::string{});
+    }
+    if (column.not_null) flags += (flags.empty() ? std::string{} : ", ") + "NOT NULL";
+    if (!column.default_value.empty()) {
+      flags += (flags.empty() ? std::string{} : ", ") + "default " + column.default_value;
+    }
+    lines.push_back(ftxui::hbox({
+        ftxui::text("    " + fit_text(column.name, 26, false)),
+        ftxui::text(fit_text(column.declared_type, 14, false)) |
+            ftxui::color(ftxui::Color::Yellow),
+        ftxui::text(flags) | ftxui::color(ftxui::Color::Green),
+    }));
+  }
+
+  if (!table_schema_.foreign_keys.empty()) {
+    lines.push_back(ftxui::separatorLight());
+    lines.push_back(ftxui::text(" FOREIGN KEYS ") | ftxui::bold | ftxui::color(ftxui::Color::Cyan));
+    for (const auto& key : table_schema_.foreign_keys) {
+      lines.push_back(ftxui::text("    " + key.column + " -> " + key.referenced_table + "." +
+                                  key.referenced_column + "  (on delete " + key.on_delete + ")"));
+    }
+  }
+
+  lines.push_back(ftxui::separatorLight());
+  lines.push_back(ftxui::text(" INDEXES ") | ftxui::bold | ftxui::color(ftxui::Color::Cyan));
+  const auto indexes = schema_service_->list_index_details(table_schema_.name);
+  if (indexes.empty()) {
+    lines.push_back(ftxui::text("    none") | ftxui::dim);
+  } else {
+    for (const auto& index : indexes) {
+      std::string columns;
+      for (std::size_t i = 0; i < index.columns.size(); ++i) {
+        columns += (i == 0 ? std::string{} : ", ") + index.columns[i];
+      }
+      lines.push_back(ftxui::text("    " + index.name + " (" + columns + ")" +
+                                  (index.unique ? "  unique" : "")));
+    }
+  }
+
+  lines.push_back(ftxui::separatorLight());
+  lines.push_back(ftxui::text(" TRIGGERS ") | ftxui::bold | ftxui::color(ftxui::Color::Cyan));
+  const auto triggers = schema_service_->list_triggers_for(table_schema_.name);
+  if (triggers.empty()) {
+    lines.push_back(ftxui::text("    none") | ftxui::dim);
+  } else {
+    for (const auto& trigger : triggers) {
+      lines.push_back(ftxui::text("    " + trigger.name + "  " + trigger.events));
+    }
+  }
+
+  if (!table_schema_.sql.empty()) {
+    lines.push_back(ftxui::separatorLight());
+    lines.push_back(ftxui::text(" DEFINITION ") | ftxui::bold | ftxui::color(ftxui::Color::Cyan));
+    for (const auto& definition_line : split_lines(table_schema_.sql)) {
+      lines.push_back(ftxui::text("    " + definition_line) | ftxui::color(ftxui::Color::GrayLight));
+    }
+  }
+
+  const int visible = std::max(1, term_height_ - kChromeHeight);
+  schema_line_count_ = static_cast<int>(lines.size());
+  schema_scroll_ = std::clamp(schema_scroll_, 0, std::max(0, schema_line_count_ - visible));
+  Elements window(lines.begin() + schema_scroll_,
+                  lines.begin() + schema_scroll_ +
+                      std::min(visible, schema_line_count_ - schema_scroll_));
+
+  Element panel = ftxui::vbox({
+                      ftxui::text(" Structure of " + table_schema_.name) | ftxui::bold,
+                      ftxui::separatorLight(),
+                      ftxui::vbox(std::move(window)) | ftxui::flex,
+                  }) |
+                  ftxui::borderLight;
+  return panel | ftxui::flex;
+}
+
+ftxui::Element App::render_help() const {
+  const auto row = [](const char* keys, const char* action) {
+    return ftxui::hbox({
+        ftxui::text(fit_text(keys, 18, false)) | ftxui::bold | ftxui::color(ftxui::Color::Cyan),
+        ftxui::text(action) | ftxui::flex,
+    });
+  };
+
+  Elements lines = {
+      ftxui::text(" Keyboard shortcuts ") | ftxui::bold | ftxui::color(ftxui::Color::Yellow),
+      ftxui::separatorLight(),
+      row("F1", "Toggle this help"),
+      row("F2", "SQL editor"),
+      row("F3", "Table structure (schema) view"),
+      row("F5", "Refresh structure and data"),
+      row("F6", "Switch between structure and data pane"),
+      row("F8", "Query history"),
+      row("F10 / q", "Quit"),
+      row("Esc", "Back or cancel"),
+      row("Up / Down", "Move selection or scroll"),
+      row("Left / Right", "Move between columns or cursor"),
+      row("Enter / s", "Cycle sort on the selected column"),
+      row("PgUp / PgDn", "Previous / next page"),
+      row("Home / End", "First / last row of the page"),
+      row("Ctrl+Up/Down", "First / last page"),
+      row("Ctrl+Left/Right", "Scroll columns"),
+      row("[ / ]", "Smaller / larger page size"),
+      row("Ctrl+F", "Filter rows by text"),
+      row("F4", "Edit the selected cell"),
+      row("n", "Insert a new row (NULL values)"),
+      row("d / Del", "Delete the selected row"),
+      row("Ctrl+S", "Commit pending changes"),
+      row("Ctrl+Z", "Roll back pending changes"),
+      row("F7", "Export page or table (CSV / JSON)"),
+      row("p", "Import a CSV file into the table"),
+      row("F9", "Database information and integrity check"),
+      row("Enter", "Inspect the full value of a cell"),
+      row("Ctrl+T", "Show the query plan (SQL editor)"),
+      row("Ctrl+E", "Execute the SQL editor buffer"),
+      ftxui::separatorLight(),
+      ftxui::text(" Press any key to close ") | ftxui::dim,
+  };
+
+  Element box = ftxui::vbox(std::move(lines)) | ftxui::borderDouble |
+                ftxui::size(ftxui::WIDTH, ftxui::EQUAL, kHelpWidth);
+  return ftxui::dbox({ftxui::filler(), box, ftxui::filler()});
+}
+
+ftxui::Element App::render_prompt() const {
+  return ftxui::hbox({
+             ftxui::text(" " + prompt_label_ + ": ") | ftxui::bold |
+                 ftxui::color(ftxui::Color::Yellow),
+             ftxui::text(prompt_draft_) | ftxui::bold,
+             ftxui::filler(),
+             ftxui::text(" Enter apply | Esc cancel ") | ftxui::dim,
+         }) |
+         ftxui::bgcolor(ftxui::Color::GrayDark);
+}
+
+ftxui::Element App::render_confirm() const {
+  ftxui::Element box = ftxui::vbox({
+                           ftxui::text(" " + confirm_message_) | ftxui::bold,
+                           ftxui::text(" y = yes    n = no    ") | ftxui::dim,
+                       }) |
+                       ftxui::borderDouble | ftxui::size(ftxui::WIDTH, ftxui::EQUAL, 62);
+  return ftxui::dbox({ftxui::filler(), box, ftxui::filler()});
+}
+
+ftxui::Element App::render_export_menu() const {
+  const std::vector<std::string> options = {
+      "Export current page as CSV",
+      "Export current page as JSON",
+      "Export whole table as CSV",
+  };
+  Elements lines;
+  lines.push_back(ftxui::text(" Export ") | ftxui::bold | ftxui::color(ftxui::Color::Yellow));
+  lines.push_back(ftxui::separatorLight());
+  for (std::size_t i = 0; i < options.size(); ++i) {
+    Element line = ftxui::text(" " + options[i]);
+    if (static_cast<int>(i) == export_selection_) {
+      line = line | ftxui::bold | ftxui::bgcolor(ftxui::Color::Blue) |
+             ftxui::color(ftxui::Color::White);
+    }
+    lines.push_back(line);
+  }
+  lines.push_back(ftxui::separatorLight());
+  lines.push_back(ftxui::text(" Enter select | Esc cancel ") | ftxui::dim);
+
+  ftxui::Element box = ftxui::vbox(std::move(lines)) | ftxui::borderDouble |
+                       ftxui::size(ftxui::WIDTH, ftxui::EQUAL, 40);
+  return ftxui::dbox({ftxui::filler(), box, ftxui::filler()});
+}
+
+ftxui::Element App::render_filter_prompt() const {
+  return ftxui::hbox({
+             ftxui::text(" Filter: ") | ftxui::bold | ftxui::color(ftxui::Color::Yellow),
+             ftxui::text(filter_draft_) | ftxui::bold,
+             ftxui::filler(),
+             ftxui::text(" Enter apply | Esc cancel ") | ftxui::dim,
+         }) |
+         ftxui::bgcolor(ftxui::Color::GrayDark);
+}
+
+ftxui::Element App::render_status_bar() const {
+  const std::string hints =
+      editor_ != nullptr && editor_->has_pending_changes()
+          ? " Ctrl+S save | F1 help "
+          : " F1 help | F10 quit ";
+  return ftxui::hbox({
+             ftxui::text(status_text()) | ftxui::color(ftxui::Color::Black) |
+                 ftxui::bgcolor(ftxui::Color::GrayLight) | ftxui::flex,
+             ftxui::text(hints) | ftxui::color(ftxui::Color::Black) |
+                 ftxui::bgcolor(ftxui::Color::GrayLight),
+         });
+}
+
+// --- keyboard --------------------------------------------------------------
+
+bool App::handle_filter_event(const ftxui::Event& event) {
+  if (event == ftxui::Event::Escape) {
+    filter_draft_ = filter_applied_;
+    overlay_ = Overlay::None;
+    return true;
+  }
+  if (event == ftxui::Event::Return) {
+    apply_filter();
+    return true;
+  }
+  if (event == ftxui::Event::Backspace) {
+    erase_at(sql_buffer_, sql_buffer_.size());  // no-op guard, never reached
+    erase_at(filter_draft_, filter_draft_.size());
+    return true;
+  }
+  if (event.is_character()) {
+    filter_draft_ += event.input();
+    return true;
+  }
+  return true;  // swallow everything else while the prompt is open
+}
+
+bool App::handle_prompt_event(const ftxui::Event& event) {
+  if (event == ftxui::Event::Escape) {
+    overlay_ = Overlay::None;
+    prompt_mode_ = PromptMode::None;
+    return true;
+  }
+  if (event == ftxui::Event::Return) {
+    submit_prompt();
+    return true;
+  }
+  if (event == ftxui::Event::Backspace) {
+    erase_at(prompt_draft_, prompt_draft_.size());
+    return true;
+  }
+  if (event.is_character()) {
+    prompt_draft_ += event.input();
+    return true;
+  }
+  return true;
+}
+
+bool App::handle_confirm_event(const ftxui::Event& event) {
+  if (event == ftxui::Event::Escape) {
+    overlay_ = Overlay::None;
+    if (confirm_action_ == ConfirmAction::QuitWithPendingChanges) exit_requested_ = false;
+    return true;
+  }
+  if (event.is_character() && (event.input() == "y" || event.input() == "Y")) {
+    submit_confirm(true);
+    return true;
+  }
+  if (event.is_character() && (event.input() == "n" || event.input() == "N")) {
+    submit_confirm(false);
+    return true;
+  }
+  return true;
+}
+
+bool App::handle_export_event(const ftxui::Event& event) {
+  if (event == ftxui::Event::Escape) {
+    overlay_ = Overlay::None;
+    return true;
+  }
+  if (event == ftxui::Event::ArrowUp) {
+    export_selection_ = std::max(0, export_selection_ - 1);
+    return true;
+  }
+  if (event == ftxui::Event::ArrowDown) {
+    export_selection_ = std::min(2, export_selection_ + 1);
+    return true;
+  }
+  if (event == ftxui::Event::Return) {
+    run_export(export_selection_);
+    return true;
+  }
+  return true;
+}
+
+bool App::handle_database_info_event(const ftxui::Event& event) {
+  if (event == ftxui::Event::F9 || event == ftxui::Event::Escape ||
+      event == ftxui::Event::F6) {
+    view_ = View::Browser;
+    set_status("");
+    return true;
+  }
+  if (event == ftxui::Event::F5) {
+    load_database_info();
+    set_status("Statistics refreshed");
+    return true;
+  }
+  return true;
+}
+
+bool App::handle_history_event(const ftxui::Event& event) {
+  const int count = static_cast<int>(history_->entries().size());
+  if (event == ftxui::Event::Escape || event == ftxui::Event::F8) {
+    overlay_ = Overlay::None;
+    return true;
+  }
+  if (event == ftxui::Event::ArrowUp) {
+    history_selection_ = std::max(0, history_selection_ - 1);
+    return true;
+  }
+  if (event == ftxui::Event::ArrowDown) {
+    history_selection_ = std::min(std::max(0, count - 1), history_selection_ + 1);
+    return true;
+  }
+  if (event == ftxui::Event::Return) {
+    load_history_entry(static_cast<std::size_t>(
+        std::clamp(history_selection_, 0, std::max(0, count - 1))));
+    return true;
+  }
+  return true;
+}
+
+bool App::handle_editor_event(const ftxui::Event& event) {
+  if (event == ftxui::Event::Escape) {
+    view_ = View::Browser;
+    set_status("");
+    return true;
+  }
+  if (event == ftxui::Event::CtrlE) {
+    execute_query();
+    return true;
+  }
+  if (event == ftxui::Event::F8) {
+    overlay_ = Overlay::History;
+    history_selection_ = std::max(0, static_cast<int>(history_->entries().size()) - 1);
+    return true;
+  }
+  if (event == ftxui::Event::CtrlT) {
+    // EXPLAIN QUERY PLAN for the first statement of the buffer.
+    const auto statements = services::split_sql_statements(sql_buffer_);
+    if (statements.empty()) {
+      set_status("Nothing to explain");
+      return true;
+    }
+    try {
+      const auto result = database_->execute("EXPLAIN QUERY PLAN " + statements.front());
+      query_result_.columns = result.columns();
+      query_result_.rows = result.rows();
+      query_result_.total_rows = static_cast<long long>(result.row_count());
+      query_result_.page = 0;
+      query_result_.page_size = static_cast<long long>(result.row_count());
+      query_executed_ = true;
+      query_errors_.clear();
+      query_changes_ = 0;
+      query_statement_count_ = 1;
+      query_elapsed_ms_ = 0.0;
+      set_status("Query plan");
+    } catch (const database::DatabaseError& error) {
+      set_status("Explain failed: " + explain(error.what()));
+    }
+    return true;
+  }
+  if (event == ftxui::Event::F3) {
+    load_schema();
+    if (schema_loaded_) {
+      view_ = View::Schema;
+      set_status("");
+    }
+    return true;
+  }
+  if (event == ftxui::Event::Backspace) {
+    erase_at_cursor();
+    return true;
+  }
+  if (event == ftxui::Event::Delete) {
+    if (sql_cursor_ < sql_buffer_.size()) {
+      erase_at(sql_buffer_, sql_cursor_ + 1);
+    }
+    return true;
+  }
+  if (event == ftxui::Event::Return) {
+    insert_at_cursor("\n");
+    return true;
+  }
+  if (event == ftxui::Event::Tab) {
+    insert_at_cursor("  ");
+    return true;
+  }
+  if (event == ftxui::Event::ArrowLeft) {
+    move_cursor(-1);
+    return true;
+  }
+  if (event == ftxui::Event::ArrowRight) {
+    move_cursor(1);
+    return true;
+  }
+  if (event == ftxui::Event::ArrowUp) {
+    move_cursor_line(-1);
+    return true;
+  }
+  if (event == ftxui::Event::ArrowDown) {
+    move_cursor_line(1);
+    return true;
+  }
+  if (event == ftxui::Event::Home) {
+    sql_cursor_ = 0;
+    return true;
+  }
+  if (event == ftxui::Event::End) {
+    sql_cursor_ = sql_buffer_.size();
+    return true;
+  }
+  if (event.is_character()) {
+    insert_at_cursor(event.input());
+    return true;
+  }
+  return true;
+}
+
+bool App::handle_schema_event(const ftxui::Event& event) {
+  if (event == ftxui::Event::F3 || event == ftxui::Event::Escape ||
+      event == ftxui::Event::F6) {
+    view_ = View::Browser;
+    set_status("");
+    return true;
+  }
+  if (event == ftxui::Event::F5) {
+    load_schema();
+    set_status("Structure reloaded");
+    return true;
+  }
+  const int visible = std::max(1, term_height_ - kChromeHeight);
+  const int max_scroll = std::max(0, schema_line_count_ - visible);
+  if (event == ftxui::Event::ArrowUp) {
+    schema_scroll_ = std::max(0, schema_scroll_ - 1);
+    return true;
+  }
+  if (event == ftxui::Event::ArrowDown) {
+    schema_scroll_ = std::min(max_scroll, schema_scroll_ + 1);
+    return true;
+  }
+  if (event == ftxui::Event::PageDown) {
+    schema_scroll_ = std::min(max_scroll, schema_scroll_ + visible);
+    return true;
+  }
+  if (event == ftxui::Event::PageUp) {
+    schema_scroll_ = std::max(0, schema_scroll_ - visible);
+    return true;
+  }
+  if (event == ftxui::Event::Home) {
+    schema_scroll_ = 0;
+    return true;
+  }
+  if (event == ftxui::Event::End) {
+    schema_scroll_ = max_scroll;
+    return true;
+  }
+  return true;
+}
+
+bool App::handle_browser_event(const ftxui::Event& event) {
+  if (event == ftxui::Event::F2) {
+    view_ = View::Editor;
+    set_status("");
+    return true;
+  }
+  if (event == ftxui::Event::F3) {
+    load_schema();
+    if (schema_loaded_) {
+      view_ = View::Schema;
+      set_status("");
+    }
+    return true;
+  }
+  if (event == ftxui::Event::ArrowUp || event == ftxui::Event::ArrowDown) {
+    const int delta = event == ftxui::Event::ArrowDown ? 1 : -1;
+    if (active_panel_ == Panel::Structure) move_object_selection(delta);
+    else move_row_selection(delta);
+    return true;
+  }
+  if (event == ftxui::Event::Return && active_panel_ == Panel::Structure) {
+    active_panel_ = Panel::Data;
+    set_status("");
+    return true;
+  }
+  if (event == ftxui::Event::Return && active_panel_ == Panel::Data) {
+    inspect_selected_value();
+    return true;
+  }
+  if (active_panel_ == Panel::Structure) {
+    if (event == ftxui::Event::ArrowLeft) active_panel_ = Panel::Data;
+    return true;
+  }
+
+  if (event == ftxui::Event::ArrowLeft) {
+    move_column_selection(-1);
+    return true;
+  }
+  if (event == ftxui::Event::ArrowRight) {
+    move_column_selection(1);
+    return true;
+  }
+  if (event == ftxui::Event::PageUp) {
+    change_page(-1);
+    return true;
+  }
+  if (event == ftxui::Event::PageDown) {
+    change_page(1);
+    return true;
+  }
+  if (event == ftxui::Event::Home) {
+    selected_row_ = 0;
+    return true;
+  }
+  if (event == ftxui::Event::End) {
+    selected_row_ = static_cast<int>(page_.rows.size()) - 1;
+    return true;
+  }
+  if (event == ftxui::Event::ArrowLeftCtrl) {
+    scroll_columns(-kVisibleColumnWindow);
+    return true;
+  }
+  if (event == ftxui::Event::ArrowRightCtrl) {
+    scroll_columns(kVisibleColumnWindow);
+    return true;
+  }
+  if (event == ftxui::Event::ArrowUpCtrl) {
+    goto_first_or_last_page(false);
+    return true;
+  }
+  if (event == ftxui::Event::ArrowDownCtrl) {
+    goto_first_or_last_page(true);
+    return true;
+  }
+  if (event.is_character() && event.input() == "s") {
+    cycle_sort();
+    return true;
+  }
+  if (event.is_character() && event.input() == "[") {
+    change_page_size(-1);
+    return true;
+  }
+  if (event.is_character() && event.input() == "]") {
+    change_page_size(1);
+    return true;
+  }
+  // Editing keys.
+  if (event == ftxui::Event::Delete || (event.is_character() && event.input() == "d")) {
+    delete_selected_row();
+    return true;
+  }
+  if (event.is_character() && event.input() == "n") {
+    insert_row();
+    return true;
+  }
+  if (event == ftxui::Event::F4) {
+    edit_selected_cell();
+    return true;
+  }
+  if (event == ftxui::Event::F7) {
+    open_export_menu();
+    return true;
+  }
+  if (event.is_character() && event.input() == "p") {
+    open_prompt(PromptMode::ImportCsv, "CSV file to import into " + current_table(),
+                std::string{std::filesystem::current_path().string() + "/import.csv"});
+    return true;
+  }
+  return true;
+}
+
+bool App::handle_event(const ftxui::Event& event, ftxui::App& screen) {
+  if (event == ftxui::Event::F10) {
+    request_exit();
+    if (exit_requested_) screen.Exit();
+    return true;
+  }
+  if (event == ftxui::Event::F1) {
+    overlay_ = overlay_ == Overlay::Help ? Overlay::None : Overlay::Help;
+    return true;
+  }
+  if (overlay_ == Overlay::Help) {
+    overlay_ = Overlay::None;
+    return true;
+  }
+  if (overlay_ == Overlay::History) return handle_history_event(event);
+  if (overlay_ == Overlay::Filter) return handle_filter_event(event);
+  if (overlay_ == Overlay::Prompt) return handle_prompt_event(event);
+  if (overlay_ == Overlay::Confirm) return handle_confirm_event(event);
+  if (overlay_ == Overlay::Export) return handle_export_event(event);
+
+  if (event == ftxui::Event::CtrlS) {
+    commit_changes();
+    return true;
+  }
+  if (event == ftxui::Event::CtrlZ) {
+    ask_confirm("Roll back all pending changes?", ConfirmAction::RollbackChanges);
+    return true;
+  }
+
+  if (event == ftxui::Event::CtrlF) {
+    filter_draft_ = filter_applied_;
+    overlay_ = Overlay::Filter;
+    return true;
+  }
+  if (event == ftxui::Event::F2) {
+    view_ = view_ == View::Editor ? View::Browser : View::Editor;
+    set_status("");
+    return true;
+  }
+  if (event == ftxui::Event::F5) {
+    refresh_objects();
+    if (has_selection()) {
+      select_object(static_cast<std::size_t>(selected_object_));
+      if (view_ == View::Schema) load_schema();
+    }
+    set_status("Refreshed");
+    return true;
+  }
+  if (event == ftxui::Event::F9) {
+    if (view_ == View::DatabaseInfo) {
+      view_ = View::Browser;
+      set_status("");
+    } else {
+      load_database_info();
+    }
+    return true;
+  }
+  if (event == ftxui::Event::Escape) {
+    if (overlay_ == Overlay::Inspect) {
+      overlay_ = Overlay::None;
+      return true;
+    }
+    if (view_ != View::Browser) {
+      view_ = View::Browser;
+      set_status("");
+    } else {
+      set_status("");
+    }
+    return true;
+  }
+  if (event == ftxui::Event::q && active_panel_ == Panel::Structure &&
+      view_ == View::Browser) {
+    request_exit();
+    if (exit_requested_) screen.Exit();
+    return true;
+  }
+
+  if (view_ == View::Schema) return handle_schema_event(event);
+  if (view_ == View::Editor) return handle_editor_event(event);
+  return handle_browser_event(event);
+}
+
+int App::run() {
+  auto screen = ftxui::ScreenInteractive::Fullscreen();
+
+  auto renderer = ftxui::Renderer([this, &screen] {
+    term_width_ = screen.dimx();
+    term_height_ = screen.dimy();
+
+    // The help screen takes over the whole frame so that it is never clipped.
+    if (overlay_ == Overlay::Help) return render_help();
+
+    Elements body;
+    if (view_ == View::Editor) {
+      body.push_back(render_editor());
+    } else if (view_ == View::Schema) {
+      body.push_back(render_schema());
+    } else if (view_ == View::DatabaseInfo) {
+      body.push_back(render_database_info());
+    } else {
+      body.push_back(
+          ftxui::hbox({render_sidebar(), ftxui::separator(), render_browser()}) | ftxui::flex);
+    }
+    if (overlay_ == Overlay::Filter) body.push_back(render_filter_prompt());
+    if (overlay_ == Overlay::Prompt) body.push_back(render_prompt());
+
+    Elements frame = std::move(body);
+    frame.push_back(render_status_bar());
+    Element content = ftxui::vbox(std::move(frame));
+
+    // Overlays are drawn on top of the frame.
+    if (overlay_ == Overlay::History) return ftxui::dbox({content, render_history_overlay()});
+    if (overlay_ == Overlay::Confirm) return ftxui::dbox({content, render_confirm()});
+    if (overlay_ == Overlay::Export) return ftxui::dbox({content, render_export_menu()});
+    if (overlay_ == Overlay::Inspect) return ftxui::dbox({content, render_inspector()});
+    return content;
+  });
+
+  auto root = ftxui::CatchEvent(
+      std::move(renderer), [this, &screen](const ftxui::Event& event) {
+        return handle_event(event, screen);
+      });
+
+  screen.Loop(std::move(root));
+  return 0;
+}
+
+}  // namespace dbexplorer::ui
