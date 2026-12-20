@@ -27,3 +27,7 @@ API, read-only opens, extended result codes.
 
 `phase-8/notes.md` — CSV import: logical records, validated header, no type
 inference, all-or-nothing.
+
+`phase-9/notes.md` — exports: protected targets, confirmed overwrites, atomic
+replacement, documented fidelity (BLOB/REAL/duplicate labels) and one-scan
+streaming via a lazy row cursor.

@@ -1,20 +1,43 @@
 #include "dbexplorer/services/export_service.hpp"
 
 #include "dbexplorer/services/csv_record.hpp"
+#include "dbexplorer/services/export_options.hpp"
 
-#include <cstdio>
+#include <sys/types.h>
+#include <unistd.h>
+
+#include <atomic>
+#include <charconv>
+#include <cmath>
+#include <cstdint>
 #include <filesystem>
 #include <fstream>
+#include <memory>
 #include <sstream>
+#include <string>
+#include <string_view>
+#include <system_error>
 #include <utility>
+#include <vector>
 
 #include <nlohmann/json.hpp>
 
 #include "dbexplorer/database/database_error.hpp"
 #include "dbexplorer/database/transaction.hpp"
 #include "dbexplorer/services/schema_service.hpp"
+#include "dbexplorer/database/row_cursor.hpp"
 
 namespace dbexplorer::services {
+
+std::vector<std::string> parse_csv_line(std::string_view line) {
+  // One parser for the whole project: the record reader defines what a field
+  // is, so this convenience wrapper cannot drift from it.
+  std::istringstream input{std::string{line}};
+  CsvRecordReader reader{input};
+  CsvRecord record;
+  if (!reader.next(record)) return {};
+  return std::move(record.fields);
+}
 
 namespace {
 
@@ -38,68 +61,204 @@ std::string csv_field(const std::string& value, bool is_null) {
   return out;
 }
 
-std::string csv_value(const database::SqlValue& value) {
-  if (value.type() == database::SqlType::Null) return csv_field({}, true);
-  return csv_field(value.to_display_string(), false);
+
+
+}  // namespace
+
+namespace {
+
+// Shortest representation that reads back as the same double.
+std::string format_double(double value) {
+  if (!std::isfinite(value)) return value == value ? (value > 0 ? "inf" : "-inf") : "nan";
+  char buffer[64] = {};
+  const auto result = std::to_chars(buffer, buffer + sizeof(buffer), value);
+  return std::string{buffer, static_cast<std::size_t>(result.ptr - buffer)};
 }
 
-std::filesystem::path parent_of(const std::filesystem::path& target) {
-  return target.has_parent_path() ? target.parent_path() : std::filesystem::path{""};
-}
-
-void ensure_parent(const std::filesystem::path& target) {
-  const auto parent = parent_of(target);
-  if (!parent.empty()) {
-    std::error_code code;
-    std::filesystem::create_directories(parent, code);
+std::string to_hex(const std::vector<std::uint8_t>& blob) {
+  static const char* kDigits = "0123456789abcdef";
+  std::string out;
+  out.reserve(blob.size() * 2);
+  for (const std::uint8_t byte : blob) {
+    out.push_back(kDigits[byte >> 4]);
+    out.push_back(kDigits[byte & 0x0F]);
   }
+  return out;
+}
+
+// The CSV cell form, following the fidelity rules documented on the API:
+// NULL and empty text are both empty fields, BLOBs become the SQLite literal
+// `x'<hex>'`, REALs round-trip exactly.
+std::string csv_cell(const database::SqlValue& value) {
+  switch (value.type()) {
+    case database::SqlType::Null:
+      return {};
+    case database::SqlType::Integer:
+      return std::to_string(std::get<std::int64_t>(value.storage()));
+    case database::SqlType::Real:
+      return format_double(std::get<double>(value.storage()));
+    case database::SqlType::Blob:
+      return "x'" + to_hex(value.as_blob()) + "'";
+    case database::SqlType::Text:
+      break;
+  }
+  return std::get<std::string>(value.storage());
 }
 
 }  // namespace
 
-std::vector<std::string> parse_csv_line(std::string_view line) {
-  // One parser for the whole project: the record reader defines what a field
-  // is, so this convenience wrapper cannot drift from it.
-  std::istringstream input{std::string{line}};
-  CsvRecordReader reader{input};
-  CsvRecord record;
-  if (!reader.next(record)) return {};
-  return std::move(record.fields);
-}
+namespace {
+
+// Writes through a temporary sibling and only then moves the file into place, so
+// a write, flush or close failure cannot destroy or half-write the target.
+class AtomicOutput {
+ public:
+  explicit AtomicOutput(std::filesystem::path target) : target_(std::move(target)) {}
+  AtomicOutput(const AtomicOutput&) = delete;
+  AtomicOutput& operator=(const AtomicOutput&) = delete;
+  ~AtomicOutput() {
+    if (!committed_) remove_temporary();
+  }
+
+  // Returns false and sets `message` when the target could not be prepared.
+  bool open(std::string& message) {
+    std::error_code code;
+    const auto parent = target_.parent_path();
+    if (!parent.empty()) std::filesystem::create_directories(parent, code);
+    temporary_ = target_;
+    temporary_ += ".dbexplorer-tmp-" + std::to_string(pid()) + "-" + std::to_string(counter());
+    stream_ = std::make_unique<std::ofstream>(temporary_, std::ios::binary | std::ios::trunc);
+    if (!stream_->is_open()) {
+      message = "Cannot open " + temporary_.string() + " for writing";
+      return false;
+    }
+    return true;
+  }
+
+  // Writes and flushes, reporting the stream state instead of assuming success.
+  bool write(const std::string& text, std::string& message) {
+    if (text.empty()) return true;
+    if (!stream_->write(text.data(), static_cast<std::streamsize>(text.size()))) {
+      message = "Writing " + temporary_.filename().string() + " failed";
+      return false;
+    }
+    stream_->flush();
+    if (!stream_->good()) {
+      message = "Flushing " + temporary_.filename().string() + " failed";
+      return false;
+    }
+    return true;
+  }
+
+  // Flushes, closes and then replaces the destination in one step.
+  bool finish(std::string& message) {
+    stream_->flush();
+    stream_->close();
+    if (!stream_->good()) {
+      message = "Closing " + temporary_.filename().string() + " failed";
+      return false;
+    }
+    stream_.reset();
+    std::error_code code;
+    std::filesystem::rename(temporary_, target_, code);
+    if (code) {
+      message = "Replacing " + target_.filename().string() + " failed: " + code.message();
+      remove_temporary();
+      return false;
+    }
+    committed_ = true;
+    return true;
+  }
+
+ private:
+  static unsigned counter() {
+    static std::atomic<unsigned> value{0};
+    return ++value;
+  }
+
+  static unsigned long long pid() {
+    return static_cast<unsigned long long>(::getpid());
+  }
+
+  void remove_temporary() {
+    if (temporary_.empty()) return;
+    std::error_code code;
+    std::filesystem::remove(temporary_, code);
+    temporary_.clear();
+  }
+
+  std::filesystem::path target_;
+  std::filesystem::path temporary_;
+  std::unique_ptr<std::ofstream> stream_;
+  bool committed_ = false;
+};
+
+}  // namespace
 
 TransferResult ExportService::write_csv(const services::PageResult& page,
-                                        const std::filesystem::path& target) const {
+                                        const std::filesystem::path& target,
+                                        const ExportOptions& options) const {
   TransferResult result;
   result.path = target;
 
-  ensure_parent(target);
-  std::ofstream output(target);
-  if (!output.is_open()) {
-    result.warnings.push_back("Cannot open " + target.string() + " for writing");
+  const auto check = check_export_target(target, database_.path(), options);
+  if (!check.ok) {
+    result.warnings.push_back(check.reason);
     return result;
   }
 
-  for (std::size_t column = 0; column < page.columns.size(); ++column) {
-    output << (column == 0 ? std::string{} : ",")
-           << csv_field(page.columns[column].name, false);
+  std::string message;
+  AtomicOutput output{target};
+  if (!output.open(message)) {
+    result.warnings.push_back(message);
+    return result;
   }
-  output << '\n';
 
+  std::string text;
+  for (std::size_t column = 0; column < page.columns.size(); ++column) {
+    if (column > 0) text += ',';
+    text += csv_field(page.columns[column].name, false);
+  }
+  text += '\n';
   for (const auto& row : page.rows) {
     for (std::size_t column = 0; column < page.columns.size(); ++column) {
-      output << (column == 0 ? std::string{} : ",")
-             << (column < row.size() ? csv_value(row[column]) : std::string{});
+      if (column > 0) text += ',';
+      text += column < row.size() ? csv_field(csv_cell(row[column]), false) : std::string{};
     }
-    output << '\n';
+    text += '\n';
+  }
+  if (!output.write(text, message) || !output.finish(message)) {
+    result.warnings.push_back(message);
+    return result;
   }
   result.rows = page.rows.size();
   return result;
 }
 
 TransferResult ExportService::write_json(const services::PageResult& page,
-                                         const std::filesystem::path& target) const {
+                                         const std::filesystem::path& target,
+                                         const ExportOptions& options) const {
   TransferResult result;
   result.path = target;
+
+  const auto check = check_export_target(target, database_.path(), options);
+  if (!check.ok) {
+    result.warnings.push_back(check.reason);
+    return result;
+  }
+
+  // A JSON object cannot hold two keys of the same name. Collapsing them would
+  // silently drop a column, so the lossy format is refused instead.
+  for (std::size_t i = 0; i < page.columns.size(); ++i) {
+    for (std::size_t j = i + 1; j < page.columns.size(); ++j) {
+      if (page.columns[i].name == page.columns[j].name) {
+        result.warnings.push_back("Column '" + page.columns[i].name +
+                                  "' appears more than once; JSON export cannot keep "
+                                  "both, use CSV instead");
+        return result;
+      }
+    }
+  }
 
   nlohmann::json document = nlohmann::json::array();
   for (const auto& row : page.rows) {
@@ -107,92 +266,129 @@ TransferResult ExportService::write_json(const services::PageResult& page,
     for (std::size_t column = 0; column < page.columns.size(); ++column) {
       const database::SqlValue value =
           column < row.size() ? row[column] : database::SqlValue{};
+      const std::string& name = page.columns[column].name;
       switch (value.type()) {
         case database::SqlType::Null:
-          record[page.columns[column].name] = nullptr;
+          record[name] = nullptr;
           break;
         case database::SqlType::Integer:
-          record[page.columns[column].name] = value.as_integer().value_or(0);
+          record[name] = std::get<std::int64_t>(value.storage());
           break;
         case database::SqlType::Real:
-          record[page.columns[column].name] = value.as_real().value_or(0.0);
+          // Parsed from the shortest round-trip text so the double survives.
+          record[name] = nlohmann::json::parse(format_double(std::get<double>(value.storage())));
           break;
         case database::SqlType::Text:
-          record[page.columns[column].name] = value.as_text().value_or(std::string{});
+          record[name] = std::get<std::string>(value.storage());
           break;
         case database::SqlType::Blob:
-          // Blobs are not valid JSON text; keep them inspectable as hex.
-          record[page.columns[column].name] = value.to_display_string();
+          // Binary is not valid JSON text. The hex object below is documented
+          // and reversible, unlike a "<BLOB n bytes>" placeholder.
+          record[name] = {{"$dbexplorer_blob_hex", to_hex(value.as_blob())}};
           break;
       }
     }
     document.push_back(std::move(record));
   }
 
-  ensure_parent(target);
-  std::ofstream output(target);
-  if (!output.is_open()) {
-    result.warnings.push_back("Cannot open " + target.string() + " for writing");
+  std::string message;
+  AtomicOutput output{target};
+  if (!output.open(message)) {
+    result.warnings.push_back(message);
     return result;
   }
-  output << document.dump(2) << '\n';
+  if (!output.write(document.dump(2) + "\n", message) || !output.finish(message)) {
+    result.warnings.push_back(message);
+    return result;
+  }
   result.rows = page.rows.size();
   return result;
 }
 
 TransferResult ExportService::table_to_csv(const std::string& table,
                                            const std::filesystem::path& target,
-                                           long long max_rows) const {
+                                           long long max_rows,
+                                           const ExportOptions& options) const {
   TransferResult result;
   result.path = target;
-  ensure_parent(target);
-  std::ofstream output(target);
-  if (!output.is_open()) {
-    result.warnings.push_back("Cannot open " + target.string() + " for writing");
+
+  const auto check = check_export_target(target, database_.path(), options);
+  if (!check.ok) {
+    result.warnings.push_back(check.reason);
     return result;
   }
 
+  // One snapshot for the whole export: the scan runs inside a read transaction,
+  // so a concurrent writer cannot make the file show a table that never existed.
+  database::TransactionSession session{database_};
+  try {
+    session.begin(database::SessionOwner::Export, /*read_only=*/true);
+  } catch (const database::DatabaseError& error) {
+    result.warnings.push_back(error.what());
+    return result;
+  }
+
+  std::string message;
+  AtomicOutput output{target};
+  if (!output.open(message)) {
+    session.discard();
+    result.warnings.push_back(message);
+    return result;
+  }
+
+  // The column list and one scan, not a COUNT(*) and a schema lookup per chunk.
+  std::unique_ptr<database::RowCursor> cursor;
+  try {
+    cursor = database_.scan("SELECT * FROM " + SchemaService::quote_identifier(table));
+  } catch (const database::DatabaseError& error) {
+    session.discard();
+    result.warnings.push_back(error.what());
+    return result;
+  }
+
+  std::string text;
+  for (std::size_t column = 0; column < cursor->columns().size(); ++column) {
+    if (column > 0) text += ',';
+    text += csv_field(cursor->columns()[column].name, false);
+  }
+  text += '\n';
+
   long long written = 0;
-  long long offset = 0;
-  constexpr long long chunk = 500;
-  bool header_written = false;
+  std::vector<database::SqlValue> row;
   while (max_rows <= 0 || written < max_rows) {
-    services::PageRequest request;
-    request.table = table;
-    request.page = offset / chunk;
-    request.page_size = chunk;
-    services::PageResult page;
+    bool ok = false;
     try {
-      page = TableDataService{database_}.fetch_page(request);
+      ok = cursor->next(row);
     } catch (const database::DatabaseError& error) {
+      session.discard();
       result.warnings.push_back(error.what());
       return result;
     }
-    if (page.columns.empty()) {
-      result.warnings.push_back("Table " + table + " is not readable");
-      return result;
+    if (!ok) break;
+    for (std::size_t column = 0; column < cursor->columns().size(); ++column) {
+      if (column > 0) text += ',';
+      text += column < row.size() ? csv_field(csv_cell(row[column]), false) : std::string{};
     }
-    if (!header_written) {
-      for (std::size_t column = 0; column < page.columns.size(); ++column) {
-        output << (column == 0 ? std::string{} : ",")
-               << csv_field(page.columns[column].name, false);
+    text += '\n';
+    ++written;
+    // Bounded by batch size: nothing accumulates beyond the current buffer.
+    if (text.size() >= 64 * 1024) {
+      if (!output.write(text, message)) {
+        session.discard();
+        result.warnings.push_back(message);
+        return result;
       }
-      output << '\n';
-      header_written = true;
+      text.clear();
     }
-    for (const auto& row : page.rows) {
-      if (max_rows > 0 && written >= max_rows) break;
-      for (std::size_t column = 0; column < page.columns.size(); ++column) {
-        output << (column == 0 ? std::string{} : ",")
-               << (column < row.size() ? csv_value(row[column]) : std::string{});
-      }
-      output << '\n';
-      ++written;
-    }
-    result.rows = static_cast<std::size_t>(written);
-    if (static_cast<long long>(page.rows.size()) < chunk) break;
-    offset += chunk;
   }
+
+  if (!output.write(text, message) || !output.finish(message)) {
+    session.discard();
+    result.warnings.push_back(message);
+    return result;
+  }
+  session.commit();
+  result.rows = static_cast<std::size_t>(written);
   return result;
 }
 

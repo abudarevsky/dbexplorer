@@ -40,7 +40,7 @@ enum class Overlay { None, Help, Filter, History, Prompt, Confirm, Export, Inspe
 enum class PromptMode { None, Filter, EditCell, ImportCsv, ExportTarget };
 
 // What a confirmation dialog decides.
-enum class ConfirmAction { DeleteRow, QuitWithPendingChanges, RollbackChanges };
+enum class ConfirmAction { DeleteRow, QuitWithPendingChanges, RollbackChanges, OverwriteExport };
 
 // Top level application object: owns the database connection, the inspection
 // services and all view state.
@@ -102,6 +102,9 @@ class App {
   void open_prompt(PromptMode mode, std::string label, std::string initial);
   void submit_prompt();
   void ask_confirm(std::string message, ConfirmAction action);
+  // Exports one selection to `target`, asking before replacing an existing file.
+  void run_export_to(const std::filesystem::path& target, int selection,
+                     const services::ExportOptions& options);
   void submit_confirm(bool accept);
 
   // --- status ------------------------------------------------------------
@@ -221,6 +224,8 @@ class App {
   std::optional<services::RowIdentity> row_identity_;
   // Identity captured when a destructive dialog was opened: the dialog acts on
   // that row even if the page is refreshed underneath it.
+  // The export the user just confirmed overwriting, replayed with permission.
+  std::optional<std::filesystem::path> pending_export_target_;
   std::optional<services::RowIdentity> pending_identity_;
   std::vector<database::SqlValue> pending_delete_keys_;
   services::TextBuffer prompt_buffer_;

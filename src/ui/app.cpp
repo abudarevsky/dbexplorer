@@ -703,6 +703,36 @@ void App::import_csv(const std::filesystem::path& source) {
              " row(s) attempted): " + result.warnings.front());
 }
 
+void App::run_export_to(const std::filesystem::path& target, int selection,
+                        const services::ExportOptions& options) {
+  services::TransferResult result;
+  const auto page = page_;
+  try {
+    if (selection == 0) result = export_service_->write_csv(page, target, options);
+    else if (selection == 1) result = export_service_->write_json(page, target, options);
+    else result = export_service_->table_to_csv(current_table(), target, 0, options);
+  } catch (const database::DatabaseError& error) {
+    set_status(std::string{"Export failed: "} + explain(error.what()));
+    return;
+  }
+  if (result.warnings.empty()) {
+    set_status("Exported " + std::to_string(result.rows) + " row(s) to " +
+               target.filename().string());
+    return;
+  }
+  const std::string reason = result.warnings.front();
+  if (result.warnings.size() == 1 && reason.find("confirm to overwrite") != std::string::npos) {
+    // Only ask when the target really exists: a refused database file must not
+    // turn into a confirmation the user could accept.
+    ask_confirm("Overwrite the existing file " + target.filename().string() + "?",
+                ConfirmAction::OverwriteExport);
+    pending_export_target_ = target;
+    set_status(reason);
+    return;
+  }
+  set_status("Export failed: " + reason);
+}
+
 void App::submit_prompt() {
   const PromptMode mode = prompt_mode_;
   const std::string text = prompt_buffer_.text();
@@ -741,21 +771,9 @@ void App::submit_prompt() {
     case PromptMode::ImportCsv:
       import_csv(std::filesystem::path{text});
       return;
-    case PromptMode::ExportTarget: {
-      const auto page = page_;
-      services::TransferResult result;
-      const std::filesystem::path target{text};
-      if (export_selection_ == 0) result = export_service_->write_csv(page, target);
-      else if (export_selection_ == 1) result = export_service_->write_json(page, target);
-      else result = export_service_->table_to_csv(current_table(), target);
-      if (result.warnings.empty()) {
-        set_status("Exported " + std::to_string(result.rows) + " row(s) to " +
-                   target.filename().string());
-      } else {
-        set_status("Export failed: " + result.warnings.front());
-      }
+    case PromptMode::ExportTarget:
+      run_export_to(std::filesystem::path{text}, export_selection_, {});
       return;
-    }
     case PromptMode::None:
       return;
   }
@@ -789,6 +807,18 @@ void App::submit_confirm(bool accept) {
       return;
     case ConfirmAction::RollbackChanges:
       if (accept) rollback_changes();
+      return;
+    case ConfirmAction::OverwriteExport:
+      if (accept && pending_export_target_.has_value()) {
+        const auto target = *pending_export_target_;
+        pending_export_target_.reset();
+        run_export_to(target, export_selection_,
+                      services::ExportOptions{.overwrite_existing = true});
+      } else {
+        // Declining leaves the existing file untouched.
+        pending_export_target_.reset();
+        set_status("Export cancelled: the existing file was left as it was");
+      }
       return;
     case ConfirmAction::QuitWithPendingChanges:
       if (accept) {

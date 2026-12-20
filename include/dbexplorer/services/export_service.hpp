@@ -6,6 +6,7 @@
 #include <vector>
 
 #include "dbexplorer/database/database.hpp"
+#include "dbexplorer/services/export_options.hpp"
 #include "dbexplorer/services/table_data_service.hpp"
 
 namespace dbexplorer::services {
@@ -56,17 +57,34 @@ class ExportService {
   explicit ExportService(database::Database& database) : database_(database) {}
 
   // Writes a result page (as produced by the data viewer or the SQL editor) to
-  // a CSV or JSON file. NULL becomes an empty CSV field and JSON null.
+  // a CSV or JSON file.
+  //
+  // Fidelity, stated instead of implied:
+  //  - CSV has no type information: NULL and the empty string are both written
+  //    as an empty field, BLOBs are written as the SQLite literal `x'<hex>'`
+  //    and REALs at shortest round-trip precision. Reading such a file back
+  //    needs those rules; a plain CSV reader will not reproduce the types.
+  //  - JSON keeps types: NULL is null, BLOBs are `{"$dbexplorer_blob_hex": "<hex>"}`
+  //    (reversible), REALs are written at round-trip precision. Duplicate column
+  //    names are refused rather than silently collapsing into one key.
+  //
+  // The file is written to a temporary sibling, flushed and closed successfully,
+  // and only then moved into place, so a failure never leaves a half written or
+  // destroyed target.
   [[nodiscard]] TransferResult write_csv(const services::PageResult& page,
-                                         const std::filesystem::path& target) const;
+                                         const std::filesystem::path& target,
+                                         const ExportOptions& options = {}) const;
   [[nodiscard]] TransferResult write_json(const services::PageResult& page,
-                                          const std::filesystem::path& target) const;
+                                          const std::filesystem::path& target,
+                                          const ExportOptions& options = {}) const;
 
-  // Streams an entire table into a CSV file. Rows are read in chunks of
-  // `chunk_size`; pass 0 to export everything.
+  // Streams an entire table into a CSV file. The table is scanned once inside a
+  // read transaction (one consistent snapshot, no COUNT(*) and no schema lookup
+  // per chunk) and rows are written as they are read, so memory stays bounded.
   [[nodiscard]] TransferResult table_to_csv(const std::string& table,
                                             const std::filesystem::path& target,
-                                            long long max_rows = 0) const;
+                                            long long max_rows = 0,
+                                            const ExportOptions& options = {}) const;
 
   // Imports a CSV file into an existing table, all-or-nothing.
   //

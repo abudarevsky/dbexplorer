@@ -19,6 +19,8 @@ enum class SessionOwner {
   GridEdit,
   SqlScript,
   CsvImport,
+  // A read-only export that needs a consistent snapshot.
+  Export,
 };
 
 [[nodiscard]] std::string_view owner_name(SessionOwner owner) noexcept;
@@ -41,7 +43,11 @@ class TransactionSession {
 
   // Opens a transaction if the connection has none. Throws DatabaseError when
   // another owner already holds the transaction, or when BEGIN fails.
-  void begin(SessionOwner owner);
+  //
+  // `read_only` starts a deferred transaction, which is what a feature that only
+  // reads (an export) needs: it gets a consistent snapshot without taking the
+  // write lock away from other connections.
+  void begin(SessionOwner owner, bool read_only = false);
   // Already running and owned by this session: safe to call repeatedly.
   void require_open() const;
 

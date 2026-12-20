@@ -34,11 +34,13 @@ std::string_view owner_name(SessionOwner owner) noexcept {
       return "sql script";
     case SessionOwner::CsvImport:
       return "csv import";
+    case SessionOwner::Export:
+      return "export";
   }
   return "unknown";
 }
 
-void TransactionSession::begin(SessionOwner owner) {
+void TransactionSession::begin(SessionOwner owner, bool read_only) {
   if (active_) {
     if (owner_ == owner) return;
     throw DatabaseError(std::string{"A transaction is already open and owned by the "} +
@@ -50,7 +52,11 @@ void TransactionSession::begin(SessionOwner owner) {
     throw DatabaseError("The connection already has an open transaction that is not owned by "
                         "any dbexplorer session; resolve it before editing data");
   }
-  database_.begin_transaction();
+  if (read_only) {
+    database_.execute("BEGIN DEFERRED");
+  } else {
+    database_.begin_transaction();
+  }
   owner_ = owner;
   active_ = true;
 }

@@ -32,6 +32,7 @@ add_library(dbexplorer_core STATIC
   src/database/database.cpp
   src/database/database_error.cpp
   src/database/result_set.cpp
+  src/database/row_cursor.cpp
   src/database/sql_value.cpp
   src/database/sqlite_database.cpp
   src/database/transaction.cpp
@@ -44,6 +45,7 @@ add_library(dbexplorer_core STATIC
   src/services/sql_statements.cpp
   src/services/table_data_service.cpp
   src/services/csv_record.cpp
+  src/services/export_options.cpp
   src/services/text_buffer.cpp
 )
 

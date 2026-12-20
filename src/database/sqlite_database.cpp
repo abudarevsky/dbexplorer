@@ -6,6 +6,7 @@
 
 #include "dbexplorer/database/database_error.hpp"
 #include "dbexplorer/database/result_set.hpp"
+#include "dbexplorer/database/row_cursor.hpp"
 #include "dbexplorer/database/sql_value.hpp"
 
 namespace dbexplorer::database {
@@ -235,8 +236,49 @@ void SqliteDatabase::close() {
   changes_ = 0;
 }
 
-ResultSet SqliteDatabase::execute(const std::string& sql,
-                                 const std::vector<SqlValue>& params) {
+namespace {
+
+// Cursor implementation: owns the prepared statement and steps it lazily.
+class ScanCursor final : public RowCursor {
+ public:
+  ScanCursor(sqlite3* handle, sqlite3_stmt* stmt, std::vector<ColumnMeta> columns)
+      : handle_(handle), stmt_(stmt) {
+    // Assigned in the body: the column list belongs to the cursor base class.
+    columns_ = std::move(columns);
+  }
+
+  bool next(std::vector<SqlValue>& row) override {
+    if (done_) return false;
+    while (true) {
+      const int rc = sqlite3_step(stmt_.get());
+      if (rc == SQLITE_ROW) {
+        const int count = sqlite3_column_count(stmt_.get());
+        row.clear();
+        row.reserve(static_cast<std::size_t>(count));
+        for (int i = 0; i < count; ++i) row.push_back(column_value(stmt_.get(), i));
+        return true;
+      }
+      if (rc == SQLITE_DONE) {
+        done_ = true;
+        return false;
+      }
+      done_ = true;
+      throw_sql_error(handle_, sql_, rc);
+    }
+  }
+
+  std::string sql_;
+
+ private:
+  sqlite3* handle_;
+  Statement stmt_;
+  bool done_ = false;
+};
+
+}  // namespace
+
+std::unique_ptr<RowCursor> SqliteDatabase::scan(const std::string& sql,
+                                                const std::vector<SqlValue>& params) {
   if (handle_ == nullptr || !is_open_) {
     throw DatabaseError("Database is not open", SQLITE_MISUSE);
   }
@@ -247,18 +289,16 @@ ResultSet SqliteDatabase::execute(const std::string& sql,
 
   const char* tail = nullptr;
   sqlite3_stmt* raw_stmt = nullptr;
-  const int prepare_rc = sqlite3_prepare_v2(handle_.get(), sql.c_str(),
-                                            static_cast<int>(sql.size()),
-                                            &raw_stmt, &tail);
+  const int prepare_rc =
+      sqlite3_prepare_v2(handle_.get(), sql.c_str(), static_cast<int>(sql.size()), &raw_stmt,
+                         &tail);
   if (prepare_rc != SQLITE_OK) {
     if (raw_stmt != nullptr) sqlite3_finalize(raw_stmt);
     throw_sql_error(handle_.get(), sql, prepare_rc);
   }
-  // Ownership of the prepared statement moves into the RAII wrapper.
-  const Statement stmt{raw_stmt};
 
-  // The API executes exactly one statement. Anything executable left over is
-  // rejected instead of silently dropped; a trailing `;` or comment is fine.
+  // The API executes exactly one statement: anything executable left over is
+  // rejected instead of dropped, a trailing `;` or comment is fine.
   std::string_view remaining{tail != nullptr ? tail : ""};
   while (true) {
     remaining = strip_leading_sql_comments(remaining);
@@ -269,54 +309,55 @@ ResultSet SqliteDatabase::execute(const std::string& sql,
     break;
   }
   if (!only_whitespace(remaining)) {
-    throw DatabaseError(
-        "This API executes one statement at a time; more SQL follows the "
-        "statement",
-        SQLITE_MISUSE);
+    throw DatabaseError("This API executes one statement at a time; more SQL follows the "
+                        "statement",
+                        SQLITE_MISUSE);
   }
 
-  const int expected = sqlite3_bind_parameter_count(stmt.get());
+  const int expected = sqlite3_bind_parameter_count(raw_stmt);
   if (static_cast<int>(params.size()) != expected) {
+    sqlite3_finalize(raw_stmt);
     throw DatabaseError("The statement takes " + std::to_string(expected) +
                             " parameter(s) but " + std::to_string(params.size()) +
                             " were supplied",
                         SQLITE_MISMATCH);
   }
-
   for (std::size_t i = 0; i < params.size(); ++i) {
-    bind_value(stmt.get(), static_cast<int>(i) + 1, params[i]);
+    // Binds happen before the cursor exists, so a failure finalises here.
+    try {
+      bind_value(raw_stmt, static_cast<int>(i) + 1, params[i]);
+    } catch (...) {
+      sqlite3_finalize(raw_stmt);
+      throw;
+    }
   }
 
-  const int column_count = sqlite3_column_count(stmt.get());
   std::vector<ColumnMeta> columns;
+  const int column_count = sqlite3_column_count(raw_stmt);
   columns.reserve(static_cast<std::size_t>(column_count));
   for (int i = 0; i < column_count; ++i) {
-    const char* name = sqlite3_column_name(stmt.get(), i);
+    const char* name = sqlite3_column_name(raw_stmt, i);
     // sqlite3_column_decltype is the name that exists in every supported
     // SQLite release (newer versions alias it to sqlite3_column_declared_type).
-    const char* type = sqlite3_column_decltype(stmt.get(), i);
+    const char* type = sqlite3_column_decltype(raw_stmt, i);
     columns.push_back(ColumnMeta{
         .name = name != nullptr ? name : "",
         .declared_type = type != nullptr ? type : "",
     });
   }
 
-  std::vector<std::vector<SqlValue>> rows;
-  while (true) {
-    const int rc = sqlite3_step(stmt.get());
-    if (rc == SQLITE_ROW) {
-      std::vector<SqlValue> row;
-      row.reserve(static_cast<std::size_t>(column_count));
-      for (int i = 0; i < column_count; ++i) {
-        row.push_back(column_value(stmt.get(), i));
-      }
-      rows.push_back(std::move(row));
-      continue;
-    }
-    if (rc == SQLITE_DONE) break;
-    throw_sql_error(handle_.get(), sql, rc);
-  }
+  auto cursor = std::make_unique<ScanCursor>(handle_.get(), raw_stmt, std::move(columns));
+  cursor->sql_ = sql;
+  return cursor;
+}
 
+ResultSet SqliteDatabase::execute(const std::string& sql,
+                                 const std::vector<SqlValue>& params) {
+  auto cursor = scan(sql, params);
+  std::vector<ColumnMeta> columns = cursor->columns();
+  std::vector<std::vector<SqlValue>> rows;
+  std::vector<SqlValue> row;
+  while (cursor->next(row)) rows.push_back(row);
   set_changes(sqlite3_changes(handle_.get()));
   return ResultSet{std::move(columns), std::move(rows)};
 }

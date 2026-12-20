@@ -80,25 +80,29 @@ TEST_CASE("JSON export produces null for NULL values", "[export]") {
 }
 
 TEST_CASE("Whole tables are streamed to CSV", "[export]") {
-  const auto path = temp_file("dbexplorer_export_table.csv");
-  auto database = dbexplorer::database::make_sqlite_database();
-  const auto db_path = temp_file("dbexplorer_export_table.db");
-  database->open(db_path);
-  database->execute("CREATE TABLE big (id INTEGER PRIMARY KEY, name TEXT)");
-  database->execute("BEGIN");
-  database->execute("WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM c WHERE i < 1200) "
+  dbexplorer_test::TempDatabase fixture{"export_table"};
+  auto& database = fixture.get();
+  const auto path = temp_file("dbexplorer_export_table_out.csv");
+  std::filesystem::remove(path);
+  database.execute("CREATE TABLE big (id INTEGER PRIMARY KEY, name TEXT)");
+  database.execute("BEGIN");
+  database.execute("WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM c WHERE i < 1200) "
                    "INSERT INTO big (name) SELECT 'row ' || i FROM c");
-  database->execute("COMMIT");
+  database.execute("COMMIT");
 
-  dbexplorer::services::ExportService service{*database};
+  dbexplorer::services::ExportService service{database};
   const auto all = service.table_to_csv("big", path);
   REQUIRE(all.rows == 1200);
+  REQUIRE(all.warnings.empty());
 
-  const auto limited = service.table_to_csv("big", path, 10);
+  // The first export created the file, so this call has to confirm the overwrite.
+  const auto limited =
+      service.table_to_csv("big", path, 10,
+                           dbexplorer::services::ExportOptions{.overwrite_existing = true});
   REQUIRE(limited.rows == 10);
+  REQUIRE(limited.warnings.empty());
 
   std::filesystem::remove(path);
-  std::filesystem::remove(db_path);
 }
 
 TEST_CASE("CSV import inserts rows in one transaction", "[export]") {
@@ -362,4 +366,362 @@ TEST_CASE("An import refuses to run on top of pending grid edits", "[import][ato
   REQUIRE(editor.has_pending_changes());
   REQUIRE(db.execute("SELECT COUNT(*) FROM t").row(0)[0].as_integer().value_or(0) == 1);
   editor.discard_pending();
+}
+
+namespace {
+// A page for the one-row tables used by the export safety tests below.
+dbexplorer::services::PageResult simple_page(dbexplorer::database::Database& database,
+                                             const std::string& table = "t") {
+  dbexplorer::services::PageRequest request;
+  request.table = table;
+  return dbexplorer::services::TableDataService{database}.fetch_page(request);
+}
+}  // namespace
+
+// ---------------------------------------------------------------------------
+// Phase 9: safe targets, atomic replacement and honest fidelity.
+// ---------------------------------------------------------------------------
+
+TEST_CASE("Exporting over the database is refused without touching it", "[export][safety]") {
+  dbexplorer_test::TempDatabase fixture{"export_protect"};
+  auto& database = fixture.get();
+  database.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)");
+  database.execute("INSERT INTO t (v) VALUES ('keep')");
+  const std::string before = read_file(fixture.path());
+
+  dbexplorer::services::ExportService service{database};
+  const auto refused = service.write_csv(simple_page(database), fixture.path());
+  REQUIRE_FALSE(refused.warnings.empty());
+  REQUIRE(read_file(fixture.path()) == before);
+
+  // Sidecars are protected too, and a symlink to the database is the same file.
+  for (const char* suffix : {"-journal", "-wal", "-shm"}) {
+    const auto sidecar = service.write_csv(simple_page(database),
+                                           std::filesystem::path{fixture.path().string() + suffix});
+    REQUIRE_FALSE(sidecar.warnings.empty());
+  }
+
+  const auto alias = std::filesystem::temp_directory_path() / "dbexplorer_export_alias.db";
+  std::filesystem::remove(alias);
+  std::filesystem::create_symlink(fixture.path(), alias);
+  const auto via_link = service.write_csv(simple_page(database), alias);
+  REQUIRE_FALSE(via_link.warnings.empty());
+  REQUIRE(read_file(fixture.path()) == before);
+  std::filesystem::remove(alias);
+}
+
+TEST_CASE("Declining an overwrite leaves the target intact", "[export][safety]") {
+  dbexplorer_test::TempDatabase fixture{"export_overwrite"};
+  auto& database = fixture.get();
+  database.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)");
+  database.execute("INSERT INTO t (v) VALUES ('one')");
+  const auto path = temp_file("dbexplorer_export_overwrite.csv");
+  std::filesystem::remove(path);
+  {
+    std::ofstream output{path};
+    output << "precious\n";
+  }
+
+  dbexplorer::services::ExportService service{database};
+  const auto refused = service.write_csv(simple_page(database), path);
+  REQUIRE_FALSE(refused.warnings.empty());
+  REQUIRE(read_file(path) == "precious\n");
+
+  const auto confirmed =
+      service.write_csv(simple_page(database), path,
+                        dbexplorer::services::ExportOptions{.overwrite_existing = true});
+  REQUIRE(confirmed.warnings.empty());
+  REQUIRE(read_file(path).find("precious") == std::string::npos);
+  std::filesystem::remove(path);
+}
+
+TEST_CASE("A failed export never replaces the destination", "[export][safety]") {
+  dbexplorer_test::TempDatabase fixture{"export_atomic"};
+  auto& database = fixture.get();
+  database.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)");
+  database.execute("INSERT INTO t (v) VALUES ('one')");
+  const auto page = simple_page(database);
+  dbexplorer::services::ExportService service{database};
+
+  // A directory that cannot be written to: the temporary file cannot be created,
+  // so the existing file must survive and the failure must be reported.
+  const auto directory = std::filesystem::temp_directory_path() / "dbexplorer_export_ro";
+  std::error_code code;
+  std::filesystem::remove_all(directory, code);
+  std::filesystem::create_directories(directory, code);
+  const auto existing = directory / "keep.csv";
+  {
+    std::ofstream output{existing};
+    output << "precious\n";
+  }
+  std::filesystem::permissions(directory,
+                               std::filesystem::perms::owner_read |
+                                   std::filesystem::perms::owner_exec,
+                               std::filesystem::perm_options::replace);
+
+  const auto result =
+      service.write_csv(page, existing,
+                        dbexplorer::services::ExportOptions{.overwrite_existing = true});
+  REQUIRE_FALSE(result.warnings.empty());
+  REQUIRE(result.failed());
+  REQUIRE(read_file(existing) == "precious\n");
+  // No temporary file was left behind next to the destination.
+  for (const auto& entry : std::filesystem::directory_iterator{directory}) {
+    REQUIRE(entry.path().filename().string() == "keep.csv");
+  }
+
+  std::filesystem::permissions(directory, std::filesystem::perms::owner_all,
+                               std::filesystem::perm_options::add);
+  std::filesystem::remove_all(directory, code);
+}
+
+TEST_CASE("Binary payloads survive a JSON round trip in a documented form",
+          "[export][fidelity]") {
+  dbexplorer_test::TempDatabase fixture{"export_blob"};
+  auto& database = fixture.get();
+  database.execute("CREATE TABLE blobs (id INTEGER PRIMARY KEY, data BLOB)");
+  database.execute("INSERT INTO blobs (data) VALUES (x'00ff10')");
+  const auto page = simple_page(database, "blobs");
+  dbexplorer::services::ExportService service{database};
+
+  const auto path = temp_file("dbexplorer_export_blob.json");
+  std::filesystem::remove(path);
+  const auto written = service.write_json(page, path);
+  REQUIRE(written.warnings.empty());
+
+  const auto document = nlohmann::json::parse(read_file(path));
+  REQUIRE(document[0]["data"].contains("$dbexplorer_blob_hex"));
+  REQUIRE(document[0]["data"]["$dbexplorer_blob_hex"] == "00ff10");
+  std::filesystem::remove(path);
+
+  // CSV documents the value as a SQLite literal so a reader can rebuild it.
+  const auto csv_path = temp_file("dbexplorer_export_blob.csv");
+  std::filesystem::remove(csv_path);
+  const auto csv_result = service.write_csv(page, csv_path);
+  REQUIRE(csv_result.warnings.empty());
+  REQUIRE(read_file(csv_path).find("x'00ff10'") != std::string::npos);
+  std::filesystem::remove(csv_path);
+}
+
+TEST_CASE("High precision REALs are written at round trip precision", "[export][fidelity]") {
+  dbexplorer_test::TempDatabase fixture{"export_real"};
+  auto& database = fixture.get();
+  database.execute("CREATE TABLE reals (id INTEGER PRIMARY KEY, v REAL)");
+  database.execute("INSERT INTO reals (v) VALUES (0.1), (1e300), (3.141592653589793)");
+  const auto page = simple_page(database, "reals");
+  dbexplorer::services::ExportService service{database};
+
+  const auto csv_path = temp_file("dbexplorer_export_real.csv");
+  std::filesystem::remove(csv_path);
+  const auto written = service.write_csv(page, csv_path);
+  REQUIRE(written.warnings.empty());
+  const auto lines = read_file(csv_path);
+  REQUIRE(lines.substr(0, lines.find('\n')) == "id,v");
+  // Each data row is "id,value"; the value must read back bit for bit.
+  const auto rows = [&] {
+    std::vector<std::string> out;
+    std::size_t at = lines.find('\n') + 1;
+    while (at < lines.size()) {
+      const auto end = lines.find('\n', at);
+      out.push_back(lines.substr(at, (end == std::string::npos ? lines.size() : end) - at));
+      if (end == std::string::npos) break;
+      at = end + 1;
+    }
+    return out;
+  }();
+  // The header was checked above, so these are the three data rows.
+  REQUIRE(rows.size() == 3);
+  const double expected_values[3] = {0.1, 1e300, 3.141592653589793};
+  for (std::size_t i = 0; i < rows.size(); ++i) {
+    const auto fields = dbexplorer::services::parse_csv_line(rows[i]);
+    REQUIRE(std::stod(fields[1]) == expected_values[i]);
+  }
+  std::filesystem::remove(csv_path);
+
+  const auto json_path = temp_file("dbexplorer_export_real.json");
+  std::filesystem::remove(json_path);
+  const auto reals_written = service.write_json(page, json_path);
+  REQUIRE(reals_written.warnings.empty());
+  const auto reals = nlohmann::json::parse(read_file(json_path));
+  REQUIRE(reals[0]["v"].get<double>() == 0.1);
+  REQUIRE(reals[1]["v"].get<double>() == 1e300);
+  REQUIRE(reals[2]["v"].get<double>() == 3.141592653589793);
+  std::filesystem::remove(json_path);
+}
+
+TEST_CASE("Duplicate column labels are refused instead of collapsed", "[export][fidelity]") {
+  dbexplorer_test::TempDatabase fixture{"export_dup"};
+  auto& database = fixture.get();
+  database.execute("CREATE TABLE dup (id INTEGER PRIMARY KEY, a TEXT)");
+  database.execute("INSERT INTO dup (a) VALUES ('x')");
+
+  // The same label twice: SQLite forbids it in one table, but a query can still
+  // produce it, and the exporter must not silently drop one of them.
+  dbexplorer::services::PageResult page;
+  page.columns = {dbexplorer::database::ColumnMeta{"a", "TEXT"},
+                  dbexplorer::database::ColumnMeta{"a", "TEXT"}};
+  page.rows = {{dbexplorer::database::SqlValue{std::string{"1"}},
+                dbexplorer::database::SqlValue{std::string{"2"}}}};
+
+  dbexplorer::services::ExportService service{database};
+  const auto json_path = temp_file("dbexplorer_export_dup.json");
+  std::filesystem::remove(json_path);
+  const auto result = service.write_json(page, json_path);
+  REQUIRE_FALSE(result.warnings.empty());
+  REQUIRE_FALSE(std::filesystem::exists(json_path));
+
+  // CSV can keep both columns, so it still works.
+  const auto csv_path = temp_file("dbexplorer_export_dup.csv");
+  std::filesystem::remove(csv_path);
+  const auto csv_result = service.write_csv(page, csv_path);
+  REQUIRE(csv_result.warnings.empty());
+  REQUIRE(read_file(csv_path) == "a,a\n1,2\n");
+  std::filesystem::remove(csv_path);
+}
+
+TEST_CASE("An empty table still produces a valid export", "[export][fidelity]") {
+  dbexplorer_test::TempDatabase fixture{"export_empty"};
+  auto& database = fixture.get();
+  database.execute("CREATE TABLE empty_t (id INTEGER PRIMARY KEY, v TEXT)");
+  dbexplorer::services::ExportService service{database};
+
+  const auto csv_path = temp_file("dbexplorer_export_empty.csv");
+  std::filesystem::remove(csv_path);
+  const auto result = service.table_to_csv("empty_t", csv_path);
+  REQUIRE(result.warnings.empty());
+  REQUIRE(result.rows == 0);
+  REQUIRE(read_file(csv_path) == "id,v\n");
+  std::filesystem::remove(csv_path);
+}
+
+TEST_CASE("Export status helpers agree with the outcome", "[export][fidelity]") {
+  dbexplorer_test::TempDatabase fixture{"export_status"};
+  auto& database = fixture.get();
+  database.execute("CREATE TABLE s (id INTEGER PRIMARY KEY)");
+  dbexplorer::services::ExportService service{database};
+  dbexplorer::services::PageRequest request;
+  request.table = "s";
+  const auto page = dbexplorer::services::TableDataService{database}.fetch_page(request);
+
+  const auto good_path = temp_file("dbexplorer_export_status.csv");
+  std::filesystem::remove(good_path);
+  REQUIRE_FALSE(service.write_csv(page, good_path).failed());
+  std::filesystem::remove(good_path);
+
+  // The open database itself is never a valid target.
+  const auto refused = service.write_csv(page, fixture.path());
+  REQUIRE(refused.failed());
+  REQUIRE_FALSE(refused.warnings.empty());
+}
+
+namespace {
+
+// A counting pass-through connection: it records every statement the export runs
+// so a test can prove the exporter does not repeat queries per chunk.
+class CountingDatabase final : public dbexplorer::database::Database {
+ public:
+  explicit CountingDatabase(dbexplorer::database::Database& inner) : inner_(inner) {
+    set_open(true);
+    set_path(inner.path());
+  }
+
+  void open(const std::filesystem::path& path, bool read_only = false) override {
+    inner_.open(path, read_only);
+    set_open(true);
+    set_path(inner_.path());
+  }
+  void close() override { inner_.close(); }
+
+  dbexplorer::database::ResultSet execute(const std::string& sql,
+                                          const std::vector<dbexplorer::database::SqlValue>& params)
+      override {
+    record(sql);
+    return inner_.execute(sql, params);
+  }
+
+  std::unique_ptr<dbexplorer::database::RowCursor> scan(
+      const std::string& sql,
+      const std::vector<dbexplorer::database::SqlValue>& params = {}) override {
+    record(sql);
+    return inner_.scan(sql, params);
+  }
+
+  [[nodiscard]] bool in_transaction() const noexcept override { return inner_.in_transaction(); }
+
+  [[nodiscard]] int count_matching(const std::string& needle) const {
+    int hits = 0;
+    for (const auto& sql : statements_) {
+      if (sql.find(needle) != std::string::npos) ++hits;
+    }
+    return hits;
+  }
+  [[nodiscard]] const std::vector<std::string>& statements() const noexcept { return statements_; }
+
+ private:
+  void record(const std::string& sql) { statements_.push_back(sql); }
+
+  dbexplorer::database::Database& inner_;
+  std::vector<std::string> statements_;
+};
+
+}  // namespace
+
+TEST_CASE("A whole table export scans once with no count or schema lookup", "[export][cursor]") {
+  dbexplorer_test::TempDatabase fixture{"export_cursor"};
+  auto& database = fixture.get();
+  database.execute("PRAGMA journal_mode=WAL");
+  database.execute("CREATE TABLE many (id INTEGER PRIMARY KEY, v TEXT)");
+  database.execute("BEGIN");
+  database.execute("WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM c WHERE i < 5000) "
+                   "INSERT INTO many (v) SELECT 'row ' || i FROM c");
+  database.execute("COMMIT");
+
+  CountingDatabase counting{database};
+  dbexplorer::services::ExportService service{counting};
+  const auto path = temp_file("dbexplorer_export_cursor.csv");
+  std::filesystem::remove(path);
+  const auto result = service.table_to_csv("many", path, 0);
+  REQUIRE(result.warnings.empty());
+  REQUIRE(result.rows == 5000);
+
+  // One scan for the whole export: no COUNT(*) and no schema lookup per batch,
+  // plus the transaction that gives the export its snapshot.
+  REQUIRE(counting.count_matching("SELECT *") == 1);
+  REQUIRE(counting.count_matching("COUNT(") == 0);
+  REQUIRE(counting.count_matching("sqlite_") == 0);
+  REQUIRE(counting.count_matching("BEGIN") == 1);
+
+  std::filesystem::remove(path);
+}
+
+TEST_CASE("A read transaction keeps a snapshot while another connection commits",
+          "[export][cursor]") {
+  // This is the guarantee the export relies on: the scan inside its transaction
+  // sees one version of the table even when a second writer commits meanwhile.
+  dbexplorer_test::TempDatabase fixture{"export_snapshot"};
+  auto& database = fixture.get();
+  database.execute("PRAGMA journal_mode=WAL");
+  database.execute("CREATE TABLE snap (id INTEGER PRIMARY KEY, v TEXT)");
+  database.execute("INSERT INTO snap (v) VALUES ('first'), ('second')");
+
+  auto writer = dbexplorer::database::make_sqlite_database();
+  writer->open(fixture.path());
+
+  // Deferred, so the snapshot is taken by the first read below - the same thing
+  // an export does. (Database::begin_transaction is BEGIN IMMEDIATE, which would
+  // take the write lock and block the other connection.)
+  database.execute("BEGIN");
+  database.execute("SELECT COUNT(*) FROM snap");
+  writer->execute("INSERT INTO snap (v) VALUES ('third')");
+
+  std::size_t seen = 0;
+  std::vector<dbexplorer::database::SqlValue> row;
+  auto cursor = database.scan("SELECT v FROM snap");
+  while (cursor->next(row)) ++seen;
+  REQUIRE(seen == 2);
+  database.execute("ROLLBACK");
+
+  // After the snapshot ends the new row is visible to everyone.
+  REQUIRE(database.execute("SELECT COUNT(*) FROM snap").row(0)[0].as_integer().value_or(0) == 3);
+  writer->close();
 }

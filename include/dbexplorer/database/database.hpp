@@ -6,6 +6,7 @@
 #include <vector>
 
 #include "dbexplorer/database/result_set.hpp"
+#include "dbexplorer/database/row_cursor.hpp"
 #include "dbexplorer/database/sql_value.hpp"
 
 namespace dbexplorer::database {
@@ -41,6 +42,11 @@ class Database {
   // Throws DatabaseError on failure.
   virtual ResultSet execute(const std::string& sql,
                             const std::vector<SqlValue>& params = {}) = 0;
+
+  // Starts a lazy scan of one statement. The returned cursor holds the prepared
+  // statement until it is destroyed, so it must outlive the loop that uses it.
+  [[nodiscard]] virtual std::unique_ptr<RowCursor> scan(
+      const std::string& sql, const std::vector<SqlValue>& params = {}) = 0;
 
   // Rows affected by the last data-modifying statement.
   [[nodiscard]] long long changes() const noexcept { return changes_; }

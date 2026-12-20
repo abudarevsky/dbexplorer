@@ -27,6 +27,9 @@ class SqliteDatabase final : public Database {
   ResultSet execute(const std::string& sql,
                     const std::vector<SqlValue>& params = {}) override;
 
+  [[nodiscard]] std::unique_ptr<RowCursor> scan(
+      const std::string& sql, const std::vector<SqlValue>& params = {}) override;
+
   [[nodiscard]] bool in_transaction() const noexcept override;
 
  private:
