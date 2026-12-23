@@ -1,9 +1,13 @@
+#include <cstdint>
 #include <filesystem>
+#include <memory>
+#include <new>
 #include <string>
 #include <vector>
 
 #include <sqlite3.h>
 
+#include "allocation_fault.hpp"
 #include "catch_amalgamated.hpp"
 #include "test_fixture.hpp"
 
@@ -291,4 +295,474 @@ TEST_CASE("Diagnostics name extended result codes", "[sqlite][diagnostics]") {
     REQUIRE(error.primary_code() == SQLITE_BUSY);
     REQUIRE(DatabaseError::name_for(error.error_code()).starts_with("SQLITE_BUSY"));
   }
+}
+
+TEST_CASE("Rejected statements release what they prepared", "[sqlite][resources]") {
+  dbexplorer_test::TempDatabase fixture{"sqlite_reject_resources"};
+  auto& database = fixture.get();
+  database.execute("CREATE TABLE t (id INTEGER PRIMARY KEY)");
+
+  // `SELECT 1; SELECT 2;` is rejected after the first statement is already
+  // prepared. If that statement were not finalised, every rejection would keep
+  // its allocation alive, and SQLite's process-wide counter would grow with it.
+  const std::int64_t before = sqlite3_memory_used();
+  constexpr int kIterations = 2000;
+  for (int i = 0; i < kIterations; ++i) {
+    bool threw = false;
+    try {
+      database.execute("SELECT 1; SELECT 2;");
+    } catch (const DatabaseError&) {
+      threw = true;
+    }
+    REQUIRE(threw);
+  }
+  const std::int64_t after = sqlite3_memory_used();
+  // A leaked statement is hundreds of bytes; 2000 of them would be a megabyte.
+  // The allowance covers SQLite's own caching, not per-rejection growth.
+  INFO("growth bytes: " << (after - before));
+  REQUIRE(after - before < 256 * 1024);
+
+  // The connection is still usable after all of it.
+  REQUIRE(database.execute("SELECT COUNT(*) FROM t").row(0)[0].as_integer().value_or(-1) == 0);
+}
+
+TEST_CASE("A prepared statement that is never run still finalises on rejection",
+          "[sqlite][resources]") {
+  dbexplorer_test::TempDatabase fixture{"sqlite_prepare_reject"};
+  auto& database = fixture.get();
+
+  const std::int64_t before = sqlite3_memory_used();
+  for (int i = 0; i < 2000; ++i) {
+    bool threw = false;
+    try {
+      auto statement = database.prepare("SELECT ?1; SELECT ?1;");
+      (void)statement;
+    } catch (const DatabaseError&) {
+      threw = true;
+    }
+    REQUIRE(threw);
+  }
+  const std::int64_t after = sqlite3_memory_used();
+  INFO("growth bytes: " << (after - before));
+  REQUIRE(after - before < 256 * 1024);
+}
+
+TEST_CASE("A cursor outliving its database does not call into it", "[sqlite][lifecycle]") {
+  dbexplorer_test::TempDatabase fixture{"sqlite_cursor_lifetime"};
+  fixture.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)");
+  fixture.execute("INSERT INTO t (v) VALUES ('a'), ('b')");
+
+  std::unique_ptr<dbexplorer::database::RowCursor> cursor;
+  std::int64_t seen_rows = 0;
+  {
+    auto database = dbexplorer::database::make_sqlite_database();
+    database->open(fixture.path());
+    cursor = database->scan("SELECT id, v FROM t ORDER BY id");
+    // Reading through the cursor while the database is alive works as usual.
+    std::vector<SqlValue> row;
+    while (cursor->next(row)) ++seen_rows;
+  }
+  // The database is gone. Finishing an already-exhausted cursor and reading a
+  // fresh one to exhaustion must not write into the destroyed database.
+  {
+    auto database = dbexplorer::database::make_sqlite_database();
+    database->open(fixture.path());
+    auto second = database->scan("SELECT id FROM t ORDER BY id");
+    std::vector<SqlValue> row;
+    while (second->next(row)) ++seen_rows;
+  }
+  REQUIRE(seen_rows == 4);
+}
+
+TEST_CASE("A cursor that is dropped mid-scan releases its statement",
+          "[sqlite][lifecycle][resources]") {
+  dbexplorer_test::TempDatabase fixture{"sqlite_cursor_drop"};
+  fixture.execute("CREATE TABLE t (id INTEGER PRIMARY KEY)");
+  fixture.execute("WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM c WHERE i < 50)"
+                  " INSERT INTO t (id) SELECT i FROM c");
+
+  const std::int64_t before = sqlite3_memory_used();
+  for (int i = 0; i < 2000; ++i) {
+    auto database = dbexplorer::database::make_sqlite_database();
+    database->open(fixture.path());
+    auto cursor = database->scan("SELECT id FROM t");
+    std::vector<SqlValue> row;
+    REQUIRE(cursor->next(row));  // one row only: the statement stays open
+  }
+  const std::int64_t after = sqlite3_memory_used();
+  INFO("growth bytes: " << (after - before));
+  REQUIRE(after - before < 512 * 1024);
+}
+
+TEST_CASE("Modification counts come from the statement, not its first word",
+          "[sqlite][changes]") {
+  dbexplorer_test::TempDatabase fixture{"sqlite_change_attribution"};
+  auto& database = fixture.get();
+  database.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)");
+
+  // A leading-keyword test calls this a SELECT-shaped statement and reports no
+  // change; SQLite knows it inserts.
+  const auto with_insert = database.execute(
+      "WITH c(i) AS (VALUES (1), (2), (3)) INSERT INTO t (v) SELECT 'v' || i FROM c");
+  REQUIRE(database.changes() == 3);
+  (void)with_insert;
+
+  // Comments in front of a statement do not hide it either.
+  database.execute("/* a comment */ INSERT INTO t (v) VALUES ('x')");
+  REQUIRE(database.changes() == 1);
+
+  // RETURNING still counts the rows it wrote.
+  database.execute("INSERT INTO t (v) VALUES ('r') RETURNING id");
+  REQUIRE(database.changes() == 1);
+
+  // A SELECT after a write must not inherit the write's count.
+  database.execute("SELECT * FROM t");
+  REQUIRE(database.changes() == 0);
+
+  // Neither does EXPLAIN, DDL or transaction control.
+  database.execute("INSERT INTO t (v) VALUES ('y')");
+  REQUIRE(database.changes() == 1);
+  database.execute("EXPLAIN INSERT INTO t (v) VALUES ('z')");
+  REQUIRE(database.changes() == 0);
+  database.execute("CREATE INDEX t_v ON t (v)");
+  REQUIRE(database.changes() == 0);
+  database.execute("BEGIN");
+  REQUIRE(database.changes() == 0);
+  database.execute("ROLLBACK");
+  REQUIRE(database.changes() == 0);
+
+  // UPDATE and DELETE are counted as before.
+  database.execute("INSERT INTO t (v) VALUES ('u1'), ('u2'), ('u3')");
+  REQUIRE(database.changes() == 3);
+  database.execute("UPDATE t SET v = 'w' WHERE v = 'u1'");
+  REQUIRE(database.changes() == 1);
+  database.execute("DELETE FROM t WHERE v = 'w'");
+  REQUIRE(database.changes() == 1);
+}
+
+TEST_CASE("A statement that starts with a separator is not credited with the write before it",
+          "[sqlite][changes]") {
+  dbexplorer_test::TempDatabase fixture{"sqlite_separator_attribution"};
+  auto& database = fixture.get();
+  database.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)");
+  database.execute("INSERT INTO t (v) VALUES ('a'), ('b')");
+  REQUIRE(database.changes() == 2);
+
+  // The text starts with a separator, so a leading-keyword test reads `;` and
+  // falls back on the counter it was just given. The statement SQLite compiled is
+  // a CREATE, which writes no rows.
+  database.execute("; CREATE TABLE u(v)");
+  REQUIRE(database.changes() == 0);
+  database.execute("CREATE TABLE u2(v)");
+  REQUIRE(database.changes() == 0);
+  // Dropping and altering are bookkeeping too, and a table really is gone.
+  database.execute("DROP TABLE u");
+  REQUIRE(database.changes() == 0);
+
+  // A separator- and comment-led *write* is still counted as a write.
+  database.execute(";  -- a note\n INSERT INTO t (v) VALUES ('c')");
+  REQUIRE(database.changes() == 1);
+}
+
+TEST_CASE("A prepared SELECT reports zero instead of the write that ran before it",
+          "[sqlite][changes]") {
+  dbexplorer_test::TempDatabase fixture{"sqlite_prepared_attribution"};
+  auto& database = fixture.get();
+  database.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)");
+  database.execute("INSERT INTO t (v) VALUES ('a'), ('b'), ('c')");
+  REQUIRE(database.changes() == 3);
+
+  auto statement = database.prepare("SELECT id FROM t ORDER BY id");
+  statement->run({});
+  // Its own count and the database's both say zero: those three rows belong to
+  // the INSERT above, not to this SELECT.
+  REQUIRE(statement->changes() == 0);
+  REQUIRE(database.changes() == 0);
+
+  // The same statement prepared for writes still counts what it writes.
+  auto insert = database.prepare("INSERT INTO t (v) VALUES (?1)");
+  insert->run({SqlValue{std::string{"d"}}});
+  REQUIRE(insert->changes() == 1);
+  REQUIRE(database.changes() == 1);
+
+  // Running the SELECT again does not bring the write's count back.
+  statement->run({});
+  REQUIRE(statement->changes() == 0);
+  REQUIRE(database.changes() == 0);
+}
+
+TEST_CASE("WITH and RETURNING report the rows they really wrote on every path",
+          "[sqlite][changes]") {
+  dbexplorer_test::TempDatabase fixture{"sqlite_with_returning"};
+  auto& database = fixture.get();
+  database.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)");
+
+  // A leading separator hides `WITH` from any keyword test, and SQLite inserts.
+  database.execute(
+      ";  WITH c(i) AS (VALUES (1), (2), (3)) INSERT INTO t (v) SELECT 'v' || i FROM c");
+  REQUIRE(database.changes() == 3);
+
+  auto cursor = database.scan("UPDATE t SET v = v || '!' WHERE id > 0 RETURNING id");
+  std::vector<SqlValue> row;
+  long long rows = 0;
+  while (cursor->next(row)) ++rows;
+  REQUIRE(rows == 3);
+  REQUIRE(database.changes() == 3);
+
+  auto statement = database.prepare("DELETE FROM t WHERE id = ?1 RETURNING id");
+  statement->run({SqlValue{std::int64_t{1}}});
+  REQUIRE(statement->changes() == 1);
+  REQUIRE(database.changes() == 1);
+  // A run that matches nothing writes nothing, and says so.
+  statement->run({SqlValue{std::int64_t{999}}});
+  REQUIRE(statement->changes() == 0);
+  REQUIRE(database.changes() == 0);
+}
+
+TEST_CASE("A cursor is attributed the rows it wrote, not a write that ran in between",
+          "[sqlite][changes]") {
+  dbexplorer_test::TempDatabase fixture{"sqlite_cursor_attribution"};
+  auto& database = fixture.get();
+  database.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)");
+  database.execute("INSERT INTO t (v) VALUES ('a'), ('b'), ('c')");
+  REQUIRE(database.changes() == 3);
+
+  // Scanned but not stepped yet, so nothing has run for this statement.
+  auto cursor = database.scan("UPDATE t SET v = 'z' WHERE id <= 3 RETURNING id");
+  // Another statement writes in between: those rows are its own.
+  database.execute("INSERT INTO t (v) VALUES ('d')");
+  REQUIRE(database.changes() == 1);
+
+  std::vector<SqlValue> row;
+  long long rows = 0;
+  while (cursor->next(row)) ++rows;
+  REQUIRE(rows == 3);
+  // The cursor reports its own three rows: not the INSERT's one, not their sum.
+  REQUIRE(database.changes() == 3);
+}
+
+TEST_CASE("The statement counter counts what is unfinalised", "[sqlite][resources]") {
+  dbexplorer_test::TempDatabase fixture{"sqlite_statement_accounting"};
+  fixture.execute("CREATE TABLE t (id INTEGER PRIMARY KEY)");
+
+  dbexplorer::database::SqliteDatabase database;
+  database.open(fixture.path());
+  REQUIRE(database.unfinalised_statement_count() == 0);
+  {
+    auto cursor = database.scan("SELECT id FROM t");
+    REQUIRE(database.unfinalised_statement_count() == 1);
+    auto statement = database.prepare("SELECT id FROM t WHERE id = ?1");
+    REQUIRE(database.unfinalised_statement_count() == 2);
+  }
+  REQUIRE(database.unfinalised_statement_count() == 0);
+}
+
+// Runs `body` once for every allocation count in range, reporting how many of
+// those runs really hit the injected failure. The body must not leak: after every
+// run the connection is asked what it still holds.
+template <typename Body>
+int inject_allocation_failures(dbexplorer::database::SqliteDatabase& database, Body&& body) {
+  int injected = 0;
+  for (std::size_t fail_on = 1; fail_on <= 32; ++fail_on) {
+    dbexplorer_test::AllocationFault::arm(fail_on);
+    try {
+      body();
+    } catch (const std::bad_alloc&) {
+      ++injected;
+    } catch (const DatabaseError&) {
+      // A rejection unrelated to the fault; the leak check below still applies.
+    }
+    // Disarmed before any assertion: the test framework allocates too.
+    dbexplorer_test::AllocationFault::disarm();
+    INFO("injected failure on allocation " << fail_on);
+    REQUIRE(database.unfinalised_statement_count() == 0);
+  }
+  dbexplorer_test::AllocationFault::disarm();
+  return injected;
+}
+
+TEST_CASE("A failing allocation while preparing leaves no statement behind",
+          "[sqlite][fault][resources]") {
+  dbexplorer_test::TempDatabase fixture{"sqlite_prepare_fault"};
+  fixture.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)");
+
+  dbexplorer::database::SqliteDatabase database;
+  database.open(fixture.path());
+  REQUIRE(database.unfinalised_statement_count() == 0);
+
+  // Every allocation count from the first to the thirty-second is made to fail in
+  // turn: the statement itself, the SQL string it keeps and anything the
+  // construction needs are all covered by that sweep. No Catch2 assertion inside
+  // the body: the injected failure may land on any of its allocations, and a
+  // `REQUIRE` would report that as an unexpected exception instead of a case.
+  const int injected = inject_allocation_failures(database, [&] {
+    auto statement = database.prepare("INSERT INTO t (v) VALUES (?1)");
+    (void)statement;
+  });
+  INFO("injected failures: " << injected);
+  REQUIRE(injected > 0);
+
+  // The connection is untouched by all of it and still works.
+  REQUIRE(database.unfinalised_statement_count() == 0);
+  REQUIRE(database.execute("SELECT COUNT(*) FROM t").row(0)[0].as_integer().value_or(-1) == 0);
+}
+
+TEST_CASE("A failing allocation while scanning leaves no statement behind",
+          "[sqlite][fault][resources]") {
+  dbexplorer_test::TempDatabase fixture{"sqlite_scan_fault"};
+  fixture.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)");
+  fixture.execute("INSERT INTO t (v) VALUES ('a'), ('b')");
+
+  dbexplorer::database::SqliteDatabase database;
+  database.open(fixture.path());
+  REQUIRE(database.unfinalised_statement_count() == 0);
+
+  const int injected = inject_allocation_failures(database, [&] {
+    auto cursor = database.scan("SELECT id, v FROM t ORDER BY id");
+    std::vector<SqlValue> row;
+    // Stepping allocates too, so the sweep covers a failure while rows are read
+    // as well as one while the cursor is created.
+    (void)cursor->next(row);
+  });
+  INFO("injected failures: " << injected);
+  REQUIRE(injected > 0);
+
+  REQUIRE(database.unfinalised_statement_count() == 0);
+  auto cursor = database.scan("SELECT id, v FROM t ORDER BY id");
+  std::vector<SqlValue> row;
+  long long rows = 0;
+  while (cursor->next(row)) ++rows;
+  REQUIRE(rows == 2);
+}
+
+TEST_CASE("A cursor refuses to step after its database is closed", "[sqlite][lifecycle]") {
+  dbexplorer_test::TempDatabase fixture{"sqlite_cursor_after_close"};
+  fixture.execute("CREATE TABLE t (id INTEGER PRIMARY KEY)");
+  fixture.execute("INSERT INTO t (id) VALUES (1), (2)");
+
+  dbexplorer::database::SqliteDatabase database;
+  database.open(fixture.path());
+  auto cursor = database.scan("SELECT id FROM t ORDER BY id");
+  auto statement = database.prepare("SELECT id FROM t");
+  std::vector<SqlValue> row;
+  REQUIRE(cursor->next(row));
+
+  database.close();
+
+  bool cursor_refused = false;
+  try {
+    (void)cursor->next(row);
+  } catch (const DatabaseError& error) {
+    cursor_refused = error.error_code() == SQLITE_MISUSE;
+  }
+  REQUIRE(cursor_refused);
+  // The refusal leaves the cursor finished instead of throwing on every call.
+  REQUIRE_FALSE(cursor->next(row));
+
+  bool run_refused = false;
+  try {
+    statement->run({});
+  } catch (const DatabaseError& error) {
+    run_refused = error.error_code() == SQLITE_MISUSE;
+  }
+  REQUIRE(run_refused);
+
+  // Destroying both after the close is supported: the statements are finalised
+  // while the connection they belong to is still owned.
+  cursor.reset();
+  statement.reset();
+}
+
+TEST_CASE("A cursor and a prepared statement survive their database being destroyed",
+          "[sqlite][lifecycle][resources]") {
+  dbexplorer_test::TempDatabase fixture{"sqlite_cursor_after_owner"};
+  fixture.execute("CREATE TABLE t (id INTEGER PRIMARY KEY)");
+  fixture.execute("INSERT INTO t (id) VALUES (1), (2), (3)");
+
+  std::unique_ptr<dbexplorer::database::RowCursor> cursor;
+  std::unique_ptr<dbexplorer::database::PreparedStatement> statement;
+  {
+    auto database = dbexplorer::database::make_sqlite_database();
+    database->open(fixture.path());
+    cursor = database->scan("SELECT id FROM t ORDER BY id");
+    statement = database->prepare("SELECT id FROM t");
+    std::vector<SqlValue> row;
+    REQUIRE(cursor->next(row));  // one row only: the statement stays open
+  }
+
+  // The database is gone. Reading is refused rather than undefined.
+  std::vector<SqlValue> row;
+  bool cursor_refused = false;
+  try {
+    (void)cursor->next(row);
+  } catch (const DatabaseError& error) {
+    cursor_refused = error.error_code() == SQLITE_MISUSE;
+  }
+  REQUIRE(cursor_refused);
+  bool run_refused = false;
+  try {
+    statement->run({});
+  } catch (const DatabaseError& error) {
+    run_refused = error.error_code() == SQLITE_MISUSE;
+  }
+  REQUIRE(run_refused);
+
+  // Destruction after the owner is gone is the supported part, and this runs
+  // under the sanitizer builds.
+  cursor.reset();
+  statement.reset();
+}
+
+TEST_CASE("A moved cursor keeps its statement and the old handle reports no rows",
+          "[sqlite][lifecycle]") {
+  dbexplorer_test::TempDatabase fixture{"sqlite_cursor_move"};
+  fixture.execute("CREATE TABLE t (id INTEGER PRIMARY KEY)");
+  fixture.execute("INSERT INTO t (id) VALUES (1), (2), (3)");
+
+  dbexplorer::database::SqliteDatabase database;
+  database.open(fixture.path());
+  std::unique_ptr<dbexplorer::database::RowCursor> cursor =
+      database.scan("SELECT id FROM t ORDER BY id");
+  std::unique_ptr<dbexplorer::database::RowCursor> moved = std::move(cursor);
+  REQUIRE(cursor == nullptr);
+
+  std::vector<SqlValue> row;
+  long long rows = 0;
+  while (moved->next(row)) ++rows;
+  REQUIRE(rows == 3);
+  REQUIRE_FALSE(moved->next(row));
+}
+
+TEST_CASE("Moving a database carries its connection, and the old object refuses work",
+          "[sqlite][lifecycle]") {
+  dbexplorer_test::TempDatabase fixture{"sqlite_database_move"};
+  fixture.execute("CREATE TABLE t (id INTEGER PRIMARY KEY)");
+  fixture.execute("INSERT INTO t (id) VALUES (1), (2), (3)");
+
+  dbexplorer::database::SqliteDatabase source;
+  source.open(fixture.path());
+  auto cursor = source.scan("SELECT id FROM t ORDER BY id");
+  auto statement = source.prepare("SELECT id FROM t WHERE id = ?1");
+
+  {
+    dbexplorer::database::SqliteDatabase moved(std::move(source));
+    REQUIRE(moved.is_open());
+    REQUIRE_FALSE(source.is_open());
+    // What the database handed out before the move is still on the connection.
+    std::vector<SqlValue> row;
+    long long rows = 0;
+    while (cursor->next(row)) ++rows;
+    REQUIRE(rows == 3);
+    statement->run({SqlValue{std::int64_t{2}}});
+    REQUIRE(statement->changes() == 0);
+  }
+
+  // The moved-from database is closed as far as it is concerned.
+  bool refused = false;
+  try {
+    (void)source.scan("SELECT 1");
+  } catch (const DatabaseError& error) {
+    refused = error.error_code() == SQLITE_MISUSE;
+  }
+  REQUIRE(refused);
 }

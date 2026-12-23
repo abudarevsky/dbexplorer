@@ -1,5 +1,12 @@
 # Phase 11 — keep large databases responsive; simplify UI seams
 
+> **Correction (phases 13 and 17).** The responsiveness claims in this note were
+> not complete. There are **no background operations, no keyboard cancellation and
+> no busy state**; every operation still runs on the UI thread. `App::invalidate_schema()`
+> never existed — invalidation lives in the `App` under other names. Rendering did
+> not query nothing until phase 17. The open items are listed in
+> `docs/ui-and-limits.md`.
+
 ## Scope delivered
 
 **Schema, index and trigger information is cached and invalidated on DDL.**
@@ -7,8 +14,9 @@
 `src/services/schema_cache.cpp`) owns the object list, per-table schema, index
 and trigger lists and the row counts. Readers are `const` and fill `mutable`
 storage: a cache is logically read-only, and `TableDataService` holds a
-`const SchemaCache*`. `App::invalidate_schema()` runs after any statement that
-can change the schema, `App::refresh_objects()` re-reads through the cache, and
+`const SchemaCache*`. Invalidation runs after any statement that can change the
+schema (the `App` clears cached counts and re-reads objects through the cache),
+`App::refresh_objects()` re-reads through the cache, and
 `render_schema()` no longer touches the database at all — it draws what was
 loaded, with its own scroll state.
 
@@ -60,8 +68,10 @@ partial result cannot look like success.
 export PATH="$HOME/.local/tools/cmake-3.31.9-macos-universal/CMake.app/Contents/bin:$PATH"
 cmake -S . -B build -DCMAKE_PREFIX_PATH=/usr/local
 cmake --build build -j
-ctest --test-dir build --output-on-failure        # or ./build/dbexplorer_tests
-./build/dbexplorer_tests "[perf]" --durations yes # the budget tests, with timings
+ctest --test-dir build --output-on-failure
+# Historical note: this note was written when CMake still produced a single
+# `./build/dbexplorer_tests` binary. That target no longer exists; the tests are
+# now `dbexplorer_core_tests` and `dbexplorer_ui_tests`. See docs/development.md.
 ./build/dbexplorer                                # TUI
 ```
 
@@ -99,7 +109,7 @@ a pty, and the numbers above come from the library-level fixture instead.
 
 | Criterion | Status |
 | --- | --- |
-| Schema/index/trigger information cached, invalidated on DDL | Done (`SchemaCache`, `App::invalidate_schema`) |
+| Schema/index/trigger information cached, invalidated on DDL | Done (`SchemaCache`; invalidation lives in the `App`, there is no `App::invalidate_schema()`) |
 | Rendering performs no database queries | Done for the browser, schema pane and object list |
 | No exact full count on every navigation | Done (`known_total_rows`, `fetch_rows`) |
 | Stable pagination ordering | Done (`rowid` tie-breaker unless `WITHOUT ROWID`) |

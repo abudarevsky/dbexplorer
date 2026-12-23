@@ -65,3 +65,53 @@ TEST_CASE("A terminal too narrow for one column still shows something", "[layout
   const auto nothing = layout::plan_columns(natural, 0, 0);
   REQUIRE(nothing.empty());
 }
+
+TEST_CASE("A fitted cell is exactly as wide as it claims", "[layout][unicode]") {
+  using dbexplorer::ui::table_layout::fit_to_cells;
+  using dbexplorer::ui::table_layout::text_cells;
+
+  // The reported bug: two wide characters in two cells came back as a single
+  // `~`, one cell, so every column after it sat one cell to the left.
+  REQUIRE(text_cells(fit_to_cells("\u754c\u754c", 2, false)) == 2);
+  REQUIRE(text_cells(fit_to_cells("\u754c\u754c", 3, false)) == 3);
+  REQUIRE(text_cells(fit_to_cells("abc", 5, false)) == 5);
+  REQUIRE(text_cells(fit_to_cells("abc", 5, true)) == 5);
+  // A single wide character in a one-cell column cannot be shown; the column is
+  // still exactly one cell wide.
+  REQUIRE(text_cells(fit_to_cells("\u754c", 1, false)) == 1);
+  REQUIRE(text_cells(fit_to_cells("", 4, false)) == 4);
+  // An ellipsis that does not fit still leaves the column exact.
+  REQUIRE(text_cells(fit_to_cells("abcd", 2, false)) == 2);
+}
+
+TEST_CASE("A code point is measured in bytes of one character", "[layout][unicode]") {
+  using dbexplorer::ui::table_layout::code_point_length;
+
+  REQUIRE(code_point_length("abc", 0) == 1);
+  REQUIRE(code_point_length("a\u00e9", 0) == 1);   // two-byte
+  REQUIRE(code_point_length("a\u754c", 1) == 3);   // three-byte CJK
+  REQUIRE(code_point_length("a\U0001F600", 1) == 4);
+  // A truncated tail reports what is left, so a caller never runs past the end.
+  REQUIRE(code_point_length("a\u754c", 2) == 1);
+  REQUIRE(code_point_length("", 0) == 0);
+}
+
+TEST_CASE("Combining marks and joined emoji are measured as documented",
+          "[layout][unicode][limits]") {
+  using dbexplorer::ui::table_layout::text_cells;
+
+  // A combining acute takes no cell of its own: `e` + U+0301 is one column.
+  REQUIRE(text_cells("e\u0301") == 1);
+  // A zero-width joiner and a variation selector are ignored too.
+  REQUIRE(text_cells("\u200d") == 0);
+  REQUIRE(text_cells("\ufe0f") == 0);
+  // A heart with an emoji variation selector is two cells, which is what a
+  // terminal draws.
+  REQUIRE(text_cells("\u2764\ufe0f") == 2);
+  // Documented limit: a joined emoji sequence is measured as the sum of its
+  // parts — heart + joiner + fire is four cells here where the terminal draws
+  // two. Recognising whole grapheme clusters needs a table this project does not
+  // carry, so the count can over-report rather than under-report; an over-wide
+  // cell costs a column of space, an under-wide one shifts every column after it.
+  REQUIRE(text_cells("\u2764\u200d\u1f525") == 4);
+}

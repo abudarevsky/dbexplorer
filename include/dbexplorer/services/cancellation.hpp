@@ -19,6 +19,12 @@ class CancellationToken {
   }
   void reset() const noexcept { cancelled_.store(false, std::memory_order_relaxed); }
 
+  // Direct access to the underlying flag, for mechanisms that poll it from
+  // outside the task loop -- the SQLite progress handler in particular, which
+  // interrupts a running statement when the flag turns true. The token must
+  // outlive every pointer to the flag it returns.
+  [[nodiscard]] const std::atomic<bool>* flag() const noexcept { return &cancelled_; }
+
  private:
   mutable std::atomic<bool> cancelled_{false};
 };

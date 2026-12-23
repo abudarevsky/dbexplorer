@@ -4,8 +4,13 @@ set -euo pipefail
 
 target="${1:-/tmp/dbexplorer_demo.db}"
 
-sqlite3 "$target" <<'SQL'
+sqlite3 -bail "$target" <<'SQL'
 PRAGMA foreign_keys = ON;
+
+-- Rebuild the demo objects so rerunning this script resets the sample data.
+DROP VIEW IF EXISTS popular_books;
+DROP TABLE IF EXISTS books;
+DROP TABLE IF EXISTS authors;
 
 CREATE TABLE authors (
   id INTEGER PRIMARY KEY,

@@ -55,53 +55,93 @@ QueryOutcome QueryService::run(std::string_view sql, ScriptPolicy policy) const 
       // Streamed rather than materialised: a result set larger than the budget
       // must not be built in memory just to be thrown away.
       auto cursor = database_.scan(slot.sql);
-      outcome.result.columns = cursor->columns();
-      outcome.result.rows.clear();
-      outcome.result.page = 0;
+      // Whether this statement has a result set is a property of the statement,
+      // read from the cursor rather than from the accumulated outcome: a write at
+      // the end of a script must not erase the rows an earlier statement showed.
+      const bool produced_result = !cursor->columns().empty();
+      if (produced_result) {
+        // A statement without a result set leaves the previous result in place, so
+        // a script that ends with a write still shows the rows the reader asked
+        // for. A statement that produces one replaces it, and with it every
+        // displayed truncation fact: they describe `result`, so an earlier
+        // statement's cut must not linger as a marker on a complete result.
+        outcome.result.columns = cursor->columns();
+        outcome.result.rows.clear();
+        outcome.result.page = 0;
+        outcome.truncated = false;
+        outcome.rows_dropped = 0;
+        outcome.truncation_reason.clear();
+      }
 
       std::vector<database::SqlValue> row;
       std::size_t bytes = 0;
       bool hit_limit = false;
       long long kept = 0;
+      long long dropped = 0;
+      std::string limit_reason;
+      // The loop never stops at the budget: a cut statement keeps stepping until
+      // the cursor says SQLITE_DONE. The budget decides what is *retained*, not
+      // what runs. Stopping here would mean reporting a statement as finished
+      // when it was not, hiding a later error and reading a change count that is
+      // not this statement's.
       while (cursor->next(row)) {
-        if (limits_.max_rows != 0 && static_cast<std::size_t>(kept) >= limits_.max_rows) {
-          hit_limit = true;
-          outcome.truncation_reason = "rows";
-          break;
+        if (!hit_limit) {
+          const bool over_rows =
+              limits_.max_rows != 0 && static_cast<std::size_t>(kept) >= limits_.max_rows;
+          const std::size_t row_bytes = estimate_row_bytes(row);
+          const bool over_bytes =
+              limits_.max_bytes != 0 && bytes + row_bytes > limits_.max_bytes;
+          if (over_rows || over_bytes) {
+            hit_limit = true;
+            limit_reason = over_rows ? "rows" : "bytes";
+            // The row that tripped the budget was fetched and then thrown away,
+            // so it counts too: a two-row result read with a one-row limit left
+            // one row behind, not none.
+            ++dropped;
+            continue;
+          }
+          bytes += row_bytes;
+          outcome.result.rows.push_back(row);
+          ++kept;
+          continue;
         }
-        const std::size_t row_bytes = estimate_row_bytes(row);
-        if (limits_.max_bytes != 0 && bytes + row_bytes > limits_.max_bytes) {
-          hit_limit = true;
-          outcome.truncation_reason = "bytes";
-          break;
-        }
-        bytes += row_bytes;
-        outcome.result.rows.push_back(row);
-        ++kept;
+        // Counted, not kept. Counting costs nothing once the statement has to be
+        // drained anyway, and it is what makes the reported number exact.
+        ++dropped;
       }
-      // The cursor is abandoned mid-scan on purpose: SQLite resets the statement
-      // when the cursor is destroyed, so nothing is left half-open.
-      outcome.result.page_size = kept;
-      outcome.result.total_rows = kept;
-      outcome.result.rows.shrink_to_fit();
-      ++outcome.succeeded;
-      slot.returned_rows = !outcome.result.columns.empty();
-      slot.rows = kept;
-      if (hit_limit) {
-        // Count what was left behind so the message can be specific.
-        long long dropped = 0;
-        while (cursor->next(row)) {
-          ++dropped;
-          if (dropped >= 1000000) break;  // enough for a message, bounded work
-        }
-        outcome.rows_dropped = dropped;
-        outcome.truncated = true;
-      }
+      // Reaching here means the statement ran to completion.
 
-      // Only INSERT/UPDATE/DELETE/REPLACE update the backend's change counter;
-      // the backend reports 0 for everything else.
+      if (produced_result) {
+        outcome.result.page_size = kept;
+        outcome.result.total_rows = kept;
+        outcome.result.rows.shrink_to_fit();
+      }
+      // The change count is read only now: the backend records a statement's
+      // count when the statement reaches SQLITE_DONE, so reading it earlier
+      // reports the previous statement's number (zero for a cut RETURNING).
+      // Only INSERT/UPDATE/DELETE/REPLACE update it; the backend reports 0 for
+      // everything else.
       slot.changes = database_.changes();
       outcome.changes += slot.changes;
+
+      slot.returned_rows = produced_result;
+      slot.rows = kept;
+      if (hit_limit) {
+        slot.truncated = true;
+        slot.rows_dropped = dropped;
+        slot.truncation_reason = limit_reason;
+        // The script level fact accumulates; the displayed one belongs to this
+        // statement's result set and replaces whatever was there.
+        outcome.script_truncated = true;
+        outcome.script_rows_dropped += dropped;
+        outcome.truncated = true;
+        outcome.rows_dropped = dropped;
+        outcome.truncation_reason = limit_reason;
+      }
+      // Only a statement that both executed and drained without an error is
+      // successful. A failure while stepping past the budget throws below and
+      // leaves this counter alone.
+      ++outcome.succeeded;
     } catch (const database::DatabaseError& error) {
       slot.error = error.what();
       outcome.errors.push_back(error.what());

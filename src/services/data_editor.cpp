@@ -40,17 +40,61 @@ std::string RowIdentity::describe() const {
 DataEditor::DataEditor(database::Database& database, SchemaService& schema_service)
     : database_(database), schema_service_(schema_service), session_(database) {}
 
+void DataEditor::note_pending_write(const std::string& table) {
+  ++pending_count_;
+  const auto existing = std::find(pending_tables_.begin(), pending_tables_.end(), table);
+  if (existing == pending_tables_.end()) pending_tables_.push_back(table);
+}
+
+void DataEditor::clear_pending() {
+  pending_count_ = 0;
+  pending_tables_.clear();
+}
+
+bool DataEditor::reconcile_after_statement() {
+  if (!session_.active()) {
+    clear_pending();
+    return false;
+  }
+  const bool open = database_.in_transaction();
+  if (!open) {
+    // The backend ended the transaction: everything pending is gone, and saying
+    // otherwise would hide data loss.
+    const std::size_t lost = pending_count_;
+    session_.forget();
+    clear_pending();
+    rollback_notice_ =
+        lost == 0
+            ? std::string{"The connection no longer has a transaction; nothing is pending."}
+            : "SQLite rolled the whole transaction back: " + std::to_string(lost) +
+                  " pending change(s) were lost. A savepoint cannot contain "
+                  "ON CONFLICT ROLLBACK or RAISE(ROLLBACK).";
+    return true;
+  }
+  if (pending_count_ == 0) {
+    // The session was opened by a mutation that failed before changing anything:
+    // close it again so neither a write lock nor a phantom "unsaved change" is
+    // left behind for the user to settle.
+    session_.discard();
+    return false;
+  }
+  return false;
+}
+
 void DataEditor::begin() { session_.begin(database::SessionOwner::GridEdit); }
 
 void DataEditor::commit() {
   if (!session_.active()) return;
   session_.commit();
-  pending_count_ = 0;
+  // The pending state is cleared only after the commit succeeded: a failed COMMIT
+  // can leave the work pending inside an open transaction, and claiming it is gone
+  // would hide exactly what the caller needs to invalidate.
+  clear_pending();
 }
 
 void DataEditor::rollback() {
   session_.rollback();
-  pending_count_ = 0;
+  clear_pending();
 }
 
 void DataEditor::discard_pending() noexcept {
@@ -58,7 +102,7 @@ void DataEditor::discard_pending() noexcept {
     session_.discard();
   } catch (...) {
   }
-  pending_count_ = 0;
+  clear_pending();
 }
 
 std::optional<std::string> DataEditor::identity_reason(const std::string& table,
@@ -150,37 +194,62 @@ bool DataEditor::matches_exactly_one_row(const std::string& table, const RowIden
 
 void DataEditor::insert_row(const std::string& table,
                             const std::vector<database::SqlValue>& values) {
-  begin();
+  // A notice always describes the most recent mutation.
+  rollback_notice_.clear();
+  // Everything this method can decide without touching the backend is decided
+  // *before* the session is opened. A refused operation must not leave a
+  // transaction behind -- and must not be the reason an earlier pending edit
+  // loses the one it was running in.
   const auto schema = schema_service_.describe_table(table);
+  if (schema.columns.empty()) {
+    throw database::DatabaseError(table + " has no columns to insert into");
+  }
   if (values.size() != schema.columns.size()) {
     throw database::DatabaseError("Expected " + std::to_string(schema.columns.size()) +
                                   " values for " + table + ", got " +
                                   std::to_string(values.size()));
   }
+  begin();
 
   // A failed insert must not undo the edits that are already pending, so it
   // runs in a savepoint that is rolled back on error.
-  database::SavepointScope scope{database_, "insert"};
-  std::string sql = "INSERT INTO " + quoted(table) + " (";
-  std::vector<database::SqlValue> params;
-  params.reserve(values.size());
-  for (std::size_t i = 0; i < values.size(); ++i) {
-    if (i > 0) sql += ", ";
-    sql += quoted(schema.columns[i].name);
-    params.push_back(values[i]);
+  try {
+    database::SavepointScope scope{database_, "insert"};
+    std::string sql = "INSERT INTO " + quoted(table) + " (";
+    std::vector<database::SqlValue> params;
+    params.reserve(values.size());
+    for (std::size_t i = 0; i < values.size(); ++i) {
+      if (i > 0) sql += ", ";
+      sql += quoted(schema.columns[i].name);
+      params.push_back(values[i]);
+    }
+    sql += ") VALUES (";
+    for (std::size_t i = 0; i < params.size(); ++i) sql += i == 0 ? "?" : ", ?";
+    sql += ")";
+    database_.execute(sql, params);
+    scope.release();
+    note_pending_write(table);
+  } catch (...) {
+    // The savepoint has already been undone; trust the connection about the rest.
+    reconcile_after_statement();
+    throw;
   }
-  sql += ") VALUES (";
-  for (std::size_t i = 0; i < params.size(); ++i) sql += i == 0 ? "?" : ", ?";
-  sql += ")";
-  database_.execute(sql, params);
-  scope.release();
-  ++pending_count_;
+  reconcile_after_statement();
 }
 
 void DataEditor::update_value(const std::string& table, const RowIdentity& identity,
                               const std::vector<database::SqlValue>& key_values,
                               const std::string& column, const database::SqlValue& value) {
-  begin();
+  rollback_notice_.clear();
+  // The identity must name the table it is about to be applied to: a key captured
+  // for one table must never address a row of another one that happens to be
+  // selected at the same position.
+  if (identity.table != table) {
+    throw database::DatabaseError("Row identity belongs to " + identity.table +
+                                  ", not to " + table);
+  }
+  // Validation first: an operation the editor refuses must never be the reason a
+  // transaction exists, and must not disturb one an earlier edit is running in.
   const auto validated = require_identity(table);
   if (validated.columns != identity.columns) {
     throw database::DatabaseError("Row identity does not match the key of " + table);
@@ -197,49 +266,74 @@ void DataEditor::update_value(const std::string& table, const RowIdentity& ident
   if (!column_exists) {
     throw database::DatabaseError("Column " + column + " does not exist in " + table);
   }
-
-  database::SavepointScope scope{database_, "update"};
-  std::string sql = "UPDATE " + quoted(table) + " SET " + quoted(column) + " = ?1";
-  const std::string clause = key_clause(validated, 2);
-  sql += clause;
-  std::vector<database::SqlValue> params;
-  params.push_back(value);
-  params.insert(params.end(), key_values.begin(), key_values.end());
-  database_.execute(sql, params);
-
-  // Exactly one row must have been touched. Anything else means the identity
-  // was ambiguous (or the row vanished), so the update is undone before the
-  // error is reported and the pending edits survive.
-  const long long changed = database_.changes();
-  if (changed != 1) {
-    scope.cancel();
-    throw database::DatabaseError("Row could not be updated: " + describe_match(
-                         static_cast<std::size_t>(std::max<long long>(0, changed))));
+  const bool edited_is_key =
+      std::find(validated.columns.begin(), validated.columns.end(), column) !=
+      validated.columns.end();
+  // A NULL key component never matches, so the row would stop being addressable
+  // and the very next edit could not find it. This is refused here rather than
+  // passed to the backend, which would happily store it: the guard does not
+  // depend on `!value.is_null()`, and it covers every component of a composite
+  // key and a declared-but-nullable primary key alike.
+  if (edited_is_key && value.is_null()) {
+    throw database::DatabaseError("Setting the key column " + column + " to NULL would make the " +
+                                  "row unaddressable: a key component never matches NULL");
   }
+  begin();
 
-  // An edit that changes a key column must keep the row addressable: the new
-  // key has to stay unique, otherwise the next edit could hit two rows.
-  const bool edited_is_key = std::find(validated.columns.begin(), validated.columns.end(),
-                                       column) != validated.columns.end();
-  if (edited_is_key && !value.is_null()) {
-    std::vector<database::SqlValue> new_key;
-    new_key.reserve(validated.columns.size());
-    for (std::size_t i = 0; i < validated.columns.size(); ++i) {
-      new_key.push_back(validated.columns[i] == column ? value : key_values[i]);
-    }
-    if (!matches_exactly_one_row(table, validated, new_key)) {
+  try {
+    database::SavepointScope scope{database_, "update"};
+    std::string sql = "UPDATE " + quoted(table) + " SET " + quoted(column) + " = ?1";
+    const std::string clause = key_clause(validated, 2);
+    sql += clause;
+    std::vector<database::SqlValue> params;
+    params.push_back(value);
+    params.insert(params.end(), key_values.begin(), key_values.end());
+    database_.execute(sql, params);
+
+    // Exactly one row must have been touched. Anything else means the identity
+    // was ambiguous (or the row vanished), so the update is undone before the
+    // error is reported and the pending edits survive.
+    const long long changed = database_.changes();
+    if (changed != 1) {
       scope.cancel();
-      throw database::DatabaseError("Row could not be updated: the new key value is not unique");
+      throw database::DatabaseError("Row could not be updated: " + describe_match(
+                           static_cast<std::size_t>(std::max<long long>(0, changed))));
     }
-  }
 
-  scope.release();
-  ++pending_count_;
+    // An edit that changes a key column must keep the row addressable: the new
+    // key has to stay unique, otherwise the next edit could hit two rows. NULL
+    // was already refused above, so every key value here is comparable.
+    if (edited_is_key) {
+      std::vector<database::SqlValue> new_key;
+      new_key.reserve(validated.columns.size());
+      for (std::size_t i = 0; i < validated.columns.size(); ++i) {
+        new_key.push_back(validated.columns[i] == column ? value : key_values[i]);
+      }
+      if (!matches_exactly_one_row(table, validated, new_key)) {
+        scope.cancel();
+        throw database::DatabaseError(
+            "Row could not be updated: the new key value is not unique");
+      }
+    }
+
+    scope.release();
+    note_pending_write(table);
+  } catch (...) {
+    reconcile_after_statement();
+    throw;
+  }
+  reconcile_after_statement();
 }
 
 void DataEditor::delete_row(const std::string& table, const RowIdentity& identity,
                             const std::vector<database::SqlValue>& key_values) {
-  begin();
+  rollback_notice_.clear();
+  // Same rule as `update_value`: an identity never addresses a different table.
+  if (identity.table != table) {
+    throw database::DatabaseError("Row identity belongs to " + identity.table +
+                                  ", not to " + table);
+  }
+  // Same ordering as `update_value`: refuse before a session exists.
   const auto validated = require_identity(table);
   if (validated.columns != identity.columns) {
     throw database::DatabaseError("Row identity does not match the key of " + table);
@@ -247,20 +341,27 @@ void DataEditor::delete_row(const std::string& table, const RowIdentity& identit
   if (key_values.size() != identity.columns.size()) {
     throw database::DatabaseError("Row identity is incomplete for " + validated.describe());
   }
+  begin();
 
-  database::SavepointScope scope{database_, "delete"};
-  const std::string sql = "DELETE FROM " + quoted(table) + key_clause(validated, 1);
-  database_.execute(sql, key_values);
+  try {
+    database::SavepointScope scope{database_, "delete"};
+    const std::string sql = "DELETE FROM " + quoted(table) + key_clause(validated, 1);
+    database_.execute(sql, key_values);
 
-  const long long deleted = database_.changes();
-  if (deleted != 1) {
-    scope.cancel();
-    throw database::DatabaseError("Row could not be deleted: " +
-                                  describe_match(static_cast<std::size_t>(
-                                      std::max<long long>(0, deleted))));
+    const long long deleted = database_.changes();
+    if (deleted != 1) {
+      scope.cancel();
+      throw database::DatabaseError("Row could not be deleted: " +
+                                    describe_match(static_cast<std::size_t>(
+                                        std::max<long long>(0, deleted))));
+    }
+    scope.release();
+    note_pending_write(table);
+  } catch (...) {
+    reconcile_after_statement();
+    throw;
   }
-  scope.release();
-  ++pending_count_;
+  reconcile_after_statement();
 }
 
 }  // namespace dbexplorer::services

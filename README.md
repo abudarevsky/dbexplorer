@@ -24,11 +24,14 @@ dbexplorer new.db --readonly
   transaction with commit / rollback and confirmations before destructive
   actions.
 - **Transfer**: CSV and JSON export (page or whole table, streamed), CSV import.
-- **Inspection**: database statistics and `PRAGMA integrity_check` in one panel.
+- **Inspection**: database statistics in one panel; row counts and
+  `PRAGMA integrity_check` are requested explicitly, because both read the whole
+  database and should not be the cost of opening a panel.
 
 ## Build
 
-Dependencies: CMake ≥ 3.20, a C++20 compiler, SQLite3, FTXUI and nlohmann/json
+Dependencies: CMake ≥ 3.21 (the preset schema this project ships), a C++20
+compiler, SQLite3, FTXUI and nlohmann/json
 (`brew install ftxui nlohmann-json` on macOS). Catch2 is vendored in
 `third_party/catch2`; see `docs/dependencies.md` for versions, licences and
 platforms that have *not* been verified.
@@ -43,23 +46,27 @@ ctest --preset release --output-on-failure
 Without CMake presets:
 
 ```bash
-cmake -S . -B build -DCMAKE_PREFIX_PATH=/usr/local
+# On Apple Silicon Homebrew installs under /opt/homebrew, elsewhere /usr/local.
+cmake -S . -B build -DCMAKE_PREFIX_PATH="/opt/homebrew;/usr/local"
 cmake --build build -j
 ctest --test-dir build --output-on-failure
 ```
 
-Options (all `ON` unless stated):
+Options:
 
-| Option | Effect |
-| --- | --- |
-| `DBEXPLORER_BUILD_UI` | builds the FTXUI interface and the `dbexplorer` executable; `OFF` configures, builds and tests the core with no FTXUI installed |
-| `DBEXPLORER_BUILD_TESTS` | builds the test executables (also gated by CMake's `BUILD_TESTING`) |
-| `DBEXPLORER_SANITIZERS` | compiles with AddressSanitizer and UndefinedBehaviorSanitizer |
+| Option | Default | Effect |
+| --- | --- | --- |
+| `DBEXPLORER_BUILD_UI` | `ON` | builds the FTXUI interface and the `dbexplorer` executable; `OFF` configures, builds and tests the core with no FTXUI installed |
+| `DBEXPLORER_BUILD_TESTS` | `ON` | builds the test executables (also gated by CMake's `BUILD_TESTING`) |
+| `DBEXPLORER_SANITIZERS` | `OFF` | compiles with AddressSanitizer and UndefinedBehaviorSanitizer |
 
 Tests are split to match: `dbexplorer_core_tests` links the core only,
 `dbexplorer_ui_tests` needs FTXUI, and four `cli_*` tests run the executable to
 check that `--help` succeeds without creating a database and that bad arguments
 are refused.
+
+Every test runs with an isolated `HOME`; query history is written under it, and a
+shared home would let one run's history appear in another's.
 
 ## Command line
 
@@ -85,7 +92,7 @@ file. A missing or unknown argument exits with status 2 and prints usage.
 | `F6` | Switch pane (structure/data, SQL editor/results) |
 | `F7` | Export the focused page or query result (CSV / JSON) |
 | `F8` | Query history |
-| `F9` | Database info and integrity check |
+| `F9` | Database info (`c` counts rows, `i` runs the integrity check) |
 | `F10` / `q` | Quit |
 | `Esc` | Back or cancel |
 | arrows | Navigate |
@@ -93,10 +100,13 @@ file. A missing or unknown argument exits with status 2 and prints usage.
 | `PgUp` / `PgDn`, `Home` / `End` | Page and row movement |
 | `Ctrl+Up/Down`, `Ctrl+Left/Right` | First/last page, scroll columns |
 | `[` / `]` | Page size |
+| `-` / `=` / `+` | Narrow / widen the selected column |
+| `0` / `*` | Reset the selected column / every width |
 | `s` | Sort by the selected column |
 | `Ctrl+F` | Filter |
 | `Ctrl+E` | Execute SQL |
 | `Ctrl+S` / `Ctrl+Z` | Commit / roll back pending changes |
+| `Ctrl+C` | Cancel the running operation (guarded quit when idle) |
 | `n` / `d` | Insert row / delete row |
 | `p` | Import CSV |
 
@@ -108,10 +118,12 @@ src/database      SQLite backend behind the Database interface
 src/services      schema inspection, data pages, queries, editing, transfer
 src/ui            FTXUI application (the only FTXUI dependent code)
 tests             Catch2 tests, including keyboard-level UI tests
-docs              per-phase notes, build commands and acceptance criteria
+docs              maintained guides and per-phase delivery notes
 ```
 
 Database logic never depends on FTXUI: `dbexplorer_core` links only SQLite and
 json, so another backend can implement `database::Database` later.
 
-See [docs/](docs/README.md) for the phase-by-phase notes.
+See [docs/](docs/README.md) for the maintained guides — architecture,
+development, editing and transactions, SQL and results, import and export, UI and
+limits — and the per-phase delivery notes behind them.

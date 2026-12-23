@@ -49,7 +49,7 @@ export PATH="$HOME/.local/tools/cmake-3.31.9-macos-universal/CMake.app/Contents/
 cmake -S . -B build -DCMAKE_PREFIX_PATH=/usr/local
 cmake --build build -j
 ctest --test-dir build --output-on-failure     # 71 test cases, 324 assertions
-./build/dbexplorer_tests
+./build/dbexplorer_tests   # historical: that target no longer exists; see docs/development.md
 
 cmake -S . -B build/sanitize -DCMAKE_PREFIX_PATH=/usr/local -DCMAKE_BUILD_TYPE=Debug \
   -DCMAKE_CXX_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer" \

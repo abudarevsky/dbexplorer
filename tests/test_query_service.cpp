@@ -1,4 +1,5 @@
 #include <filesystem>
+#include <string>
 
 #include "catch_amalgamated.hpp"
 
@@ -240,6 +241,8 @@ TEST_CASE("A byte budget bounds wide rows too", "[query][budget]") {
   REQUIRE(outcome.result.rows.size() <= 8);
   REQUIRE(outcome.truncated);
   REQUIRE(outcome.truncation_reason == "bytes");
+  // Every row the budget refused is counted: twenty rows in, however many fit.
+  REQUIRE(outcome.rows_dropped == 20 - static_cast<long long>(outcome.result.rows.size()));
 }
 
 TEST_CASE("The budget never changes what a DML statement does", "[query][budget]") {
@@ -256,4 +259,140 @@ TEST_CASE("The budget never changes what a DML statement does", "[query][budget]
   REQUIRE(outcome.changes == 250);
   REQUIRE_FALSE(outcome.truncated);
   REQUIRE(database.execute("SELECT COUNT(*) FROM t").row(0)[0].as_integer().value_or(0) == 50);
+}
+
+TEST_CASE("A two-row result with a one-row limit reports one dropped row",
+          "[query][limits]") {
+  dbexplorer_test::TempDatabase fixture{"query_drop_count"};
+  fixture.execute("CREATE TABLE t (v TEXT)");
+  fixture.execute("INSERT INTO t (v) VALUES ('a'), ('b')");
+
+  dbexplorer::services::QueryLimits limits;
+  limits.max_rows = 1;
+  dbexplorer::services::QueryService service{fixture.get(), limits};
+  const auto outcome = service.run("SELECT v FROM t ORDER BY v");
+  REQUIRE(outcome.result.rows.size() == 1);
+  REQUIRE(outcome.truncated);
+  REQUIRE(outcome.rows_dropped == 1);
+  // The statement was drained to completion, so this is the exact remainder:
+  // there is no "at least" version of this number any more.
+  REQUIRE(outcome.script_rows_dropped == 1);
+  REQUIRE(outcome.script_truncated);
+  REQUIRE(outcome.truncation_reason == "rows");
+}
+
+TEST_CASE("A script that ends with a write keeps the rows it showed", "[query][script]") {
+  dbexplorer_test::TempDatabase fixture{"query_last_result"};
+  fixture.execute("CREATE TABLE t (v TEXT)");
+  fixture.execute("INSERT INTO t (v) VALUES ('a')");
+
+  dbexplorer::services::QueryService service{fixture.get()};
+  const auto outcome = service.run("SELECT v FROM t; INSERT INTO t (v) VALUES ('b');");
+  REQUIRE(outcome.succeeded == 2);
+  // The documented contract is the last statement that *produced rows*: a write
+  // at the end does not replace it with an empty result set.
+  REQUIRE(outcome.result.rows.size() == 1);
+  REQUIRE(outcome.result.rows[0][0].as_text().value_or("") == "a");
+  REQUIRE(outcome.changes == 1);
+}
+
+TEST_CASE("A later complete result has no stale truncation marker", "[query][budget]") {
+  dbexplorer_test::TempDatabase fixture{"query_script_truncation"};
+  fixture.execute("CREATE TABLE t (v TEXT)");
+  fixture.execute("INSERT INTO t (v) VALUES ('a')");
+
+  dbexplorer::services::QueryLimits limits;
+  limits.max_rows = 1;
+  dbexplorer::services::QueryService service{fixture.get(), limits};
+  // The first statement produces two rows under a one-row limit; the second
+  // produces one and fits. The result on screen is the second one's.
+  const auto outcome = service.run("SELECT 1 UNION ALL SELECT 2; SELECT 3");
+  REQUIRE_FALSE(outcome.failed());
+  REQUIRE(outcome.succeeded == 2);
+  REQUIRE(outcome.result.rows.size() == 1);
+  REQUIRE(outcome.result.rows[0][0].as_integer().value_or(0) == 3);
+
+  // The displayed result is complete: no marker, no dropped rows, no reason.
+  REQUIRE_FALSE(outcome.truncated);
+  REQUIRE(outcome.rows_dropped == 0);
+  REQUIRE(outcome.truncation_reason.empty());
+
+  // The script is a separate fact and still says it was cut.
+  REQUIRE(outcome.script_truncated);
+  REQUIRE(outcome.script_rows_dropped == 1);
+  REQUIRE(outcome.statements[0].truncated);
+  REQUIRE(outcome.statements[0].rows_dropped == 1);
+  REQUIRE(outcome.statements[0].truncation_reason == "rows");
+  REQUIRE_FALSE(outcome.statements[1].truncated);
+  REQUIRE(outcome.statements[1].rows_dropped == 0);
+}
+
+TEST_CASE("A failure while draining a cut result is not a success", "[query][budget]") {
+  dbexplorer_test::TempDatabase fixture{"query_drain_failure"};
+  fixture.execute("CREATE TABLE s (i INTEGER PRIMARY KEY, bad INTEGER NOT NULL)");
+  fixture.execute("INSERT INTO s (i, bad) VALUES (1, 0), (2, 1), (3, 0)");
+
+  dbexplorer::services::QueryLimits limits;
+  limits.max_rows = 1;
+  dbexplorer::services::QueryService service{fixture.get(), limits};
+  // The first row fits the budget. The second makes SQLite fail *while the
+  // statement is being drained*, i.e. after retention has already stopped: the
+  // budget does not excuse the statement from finishing, and a failure there is
+  // the statement's final error.
+  const auto outcome = service.run(
+      "SELECT i, CASE WHEN bad = 1 THEN json('{malformed') ELSE i END FROM s ORDER BY i");
+  REQUIRE(outcome.failed());
+  REQUIRE(outcome.attempted == 1);
+  REQUIRE(outcome.succeeded == 0);
+  REQUIRE(outcome.statements.size() == 1);
+  REQUIRE(outcome.statements[0].failed());
+  REQUIRE(outcome.statements[0].error.find("malformed JSON") != std::string::npos);
+  // What was kept before the failure is still shown, and a failure is not
+  // reported as a budget cut.
+  REQUIRE(outcome.result.rows.size() == 1);
+  REQUIRE_FALSE(outcome.truncated);
+  REQUIRE(outcome.rows_dropped == 0);
+}
+
+TEST_CASE("A one-row budget still lets a million-row UPDATE ... RETURNING finish",
+          "[query][budget]") {
+  dbexplorer_test::TempDatabase fixture{"query_million_returning"};
+  auto& database = fixture.get();
+  database.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER NOT NULL DEFAULT 0)");
+  // 1,000,003 rows: more than a million-row counting cap could ever account for.
+  database.execute("WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM c WHERE i < 1000003)"
+                   " INSERT INTO t (v) SELECT 0 FROM c");
+  REQUIRE(database.execute("SELECT COUNT(*) FROM t").row(0)[0].as_integer().value_or(0) ==
+          1000003);
+
+  // The bulk INSERT leaves 1000003 in the backend's change counter. A statement
+  // whose count was never read would report that stale number and look correct,
+  // so the exposed count is reset to zero first.
+  const auto marker = dbexplorer::services::QueryService{database}.run("SELECT 1");
+  REQUIRE_FALSE(marker.failed());
+  REQUIRE(marker.changes == 0);
+
+  dbexplorer::services::QueryLimits limits;
+  limits.max_rows = 1;
+  dbexplorer::services::QueryService service{database, limits};
+  const auto outcome = service.run("UPDATE t SET v = v + 1 RETURNING id");
+  // No cancellation was requested: the budget limits retention only.
+  REQUIRE_FALSE(outcome.failed());
+  REQUIRE(outcome.errors.empty());
+  REQUIRE(outcome.attempted == 1);
+  REQUIRE(outcome.succeeded == 1);
+  REQUIRE(outcome.result.rows.size() == 1);
+  REQUIRE(outcome.truncated);
+  // The change count belongs to this statement and was read after the cursor
+  // completed, so it is the real number and not the reset zero. A run that
+  // stopped stepping at the budget would report nothing here.
+  REQUIRE(outcome.changes == 1000003);
+  REQUIRE(outcome.statements[0].changes == 1000003);
+  REQUIRE(outcome.rows_dropped == 1000002);
+
+  // The effect is in the database, not only in the report.
+  REQUIRE(database.execute("SELECT COUNT(*) FROM t WHERE v = 1").row(0)[0].as_integer().value_or(0) ==
+          1000003);
+  REQUIRE(database.execute("SELECT COUNT(*) FROM t WHERE v <> 1").row(0)[0].as_integer().value_or(0) ==
+          0);
 }

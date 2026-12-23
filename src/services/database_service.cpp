@@ -7,8 +7,9 @@
 
 namespace dbexplorer::services {
 
-DatabaseStatistics DatabaseService::collect() const {
+DatabaseStatistics DatabaseService::collect(const Options& options) const {
   DatabaseStatistics stats;
+  stats.integrity = "not checked";
 
   std::error_code code;
   const auto size = std::filesystem::file_size(database_.path(), code);
@@ -53,15 +54,28 @@ DatabaseStatistics DatabaseService::collect() const {
   }
   stats.foreign_key_count = foreign_key_total;
 
-  try {
-    const auto integrity = database_.execute("PRAGMA integrity_check");
-    stats.integrity = integrity.empty()
-                          ? std::string{"unknown"}
-                          : integrity.row(0)[0].to_display_string();
-  } catch (const database::DatabaseError& error) {
-    stats.integrity = std::string{"error: "} + error.what();
+  if (options.check_integrity) {
+    try {
+      const auto integrity = database_.execute("PRAGMA integrity_check");
+      stats.integrity = integrity.empty()
+                            ? std::string{"unknown"}
+                            : integrity.row(0)[0].to_display_string();
+      stats.integrity_checked = true;
+    } catch (const database::DatabaseError& error) {
+      stats.integrity = std::string{"error: "} + error.what();
+    }
   }
 
+  if (!options.exact_row_counts) {
+    // Listed without counts: the panel says what is missing instead of showing
+    // a zero that was never measured.
+    for (std::size_t row = 0; row < tables.row_count(); ++row) {
+      stats.table_rows.emplace_back(tables.row(row)[0].to_display_string(), -1);
+    }
+    return stats;
+  }
+
+  stats.row_counts_measured = true;
   for (std::size_t row = 0; row < tables.row_count(); ++row) {
     const std::string table = tables.row(row)[0].to_display_string();
     long long rows = 0;

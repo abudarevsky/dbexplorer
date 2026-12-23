@@ -1,6 +1,26 @@
 # DBExplorer documentation
 
-Notes are consolidated per development phase, as required by `AGENTS.md`:
+## Maintained guides
+
+These describe how the program works now. They are updated in the same change
+that changes the behaviour.
+
+| Topic | Guide |
+| --- | --- |
+| Layers, seams, what depends on what, threading, statement attribution and statement lifetimes | [architecture.md](architecture.md) |
+| Build, run, test, presets, the delivery gate, CI status | [development.md](development.md) |
+| Row identity, the editing transaction, refusals, cache invalidation | [editing-and-transactions.md](editing-and-transactions.md) |
+| Statement boundaries, what a query outcome reports, history | [sql-and-results.md](sql-and-results.md) |
+| CSV records, import mapping, atomic output, publication, cancellation | [import-export.md](import-export.md) |
+| Keys, panes, rendering, and the limits that are still open | [ui-and-limits.md](ui-and-limits.md) |
+| Dependency versions, licences, verified and unverified platforms | [dependencies.md](dependencies.md) |
+
+## Delivery history
+
+The phase notes below are a record of what each milestone delivered and what it
+left open. They are history: where a guide above and a phase note disagree, the
+guide is current. Commands quoted inside older notes may name build targets that
+no longer exist; they are kept as written at the time.
 
 | Phase | Notes |
 | --- | --- |
@@ -40,10 +60,55 @@ change attribution, a query result pane with its own selection and export source
 per-navigation recount, bounded query result retention, terminal-cell column
 layout, scrolling overlays, cooperative cancellation and measured budgets.
 
+`phase-14/notes.md` — transfer safety: canonical database and sidecar protection,
+exclusive temporary output, publication-time no-clobber, one cancellation contract,
+CSV row cardinality and record bounds, source-position header mapping, attempted vs
+committed counts, reusable prepared statements, and a JSON export that fails as a
+transfer instead of throwing.
+
+`phase-15/notes.md` — history persistence and test side-effects: a locked
+read-merge-write so two instances cannot overwrite each other, missing versus
+unreadable versus corrupt history, recovery copies that keep their own names, a
+durable UI notice that a query summary cannot replace, and fixtures that leave the
+temporary directory as they found them.
+
+`phase-16/notes.md` — SQLite guarantees: a REAL that is not an integer, a
+statement owned from the moment it exists — including across a failing allocation —
+modification counts read from backend metadata rather than guessed from the SQL
+text, a cursor whose lifetime contract is enforced rather than assumed, and a
+truncated result that says how many rows it left behind and whether that number is
+exact.
+
+`phase-17/notes.md` — cache, rendering and information cost: counts that follow a
+write, ordering from actual keys, rendering that queries nothing, a layout that
+measures characters instead of bytes, and an info panel that no longer scans the
+database to open itself. Background operations and cancellation were recorded
+there as **not delivered**; the delivered worker model, the cancel key and the
+measured budgets are described in `ui-and-limits.md`.
+
 `dependencies.md` — dependency versions, licences and the platforms that have
 not been verified.
+
+`phase-13/notes.md` — trustworthiness of edits and sessions:
+edits bound to the displayed object, one transition for DDL relists, transaction
+truth after a backend rollback, value fidelity on cell edits, explicit modal and
+view routing, an observable exit path and guarded exit for SQL transactions, and a
+UI test seam that leaves the user's home directory alone. (An earlier revision of
+this note claimed real-SIGINT protection; measurement showed the terminal framework
+installs its own dispositions when its loop starts, so the guarantee is carried by
+the Ctrl+C key event instead. See `development.md`, "The real-loop regressions".)
 
 `phase-12/notes.md` — reproducible verification: isolated test fixtures, atomic
 query-history persistence with a corrupt-file recovery copy, parse-before-open
 command line, CMake options and presets, split core/UI test targets, CLI tests
 and a CI workflow.
+
+`phase-18/notes.md` — documentation reconciliation and reproducible acceptance:
+maintained guides by topic, corrected completion claims and stale commands, a CMake
+minimum that matches the preset schema, portable dependency prefixes, and six
+concurrent test processes that found two fixtures sharing names in a shared
+directory. The same day a later independent review reopened the phase 18 and T18
+acceptance; the correction round (`T18-R1`–`T18-R7`), its re-run gate and the items
+that are still open or not verified are recorded at the end of that note. The
+current CTest inventory is in [development.md](development.md#the-delivery-gate);
+the counts inside older notes are the counts of the runs they describe.

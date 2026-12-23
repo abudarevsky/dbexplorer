@@ -35,6 +35,23 @@ struct PageResult {
   long long total_rows = 0;  // rows matching the filter, not the page size
   long long page = 0;
   long long page_size = 0;
+  // True when the query really had a total order, so a row stays on the same
+  // page across pages and no row is shown twice or not at all.
+  //
+  // The order comes from a unique key of the object: its primary key when no
+  // component of that key can be NULL, otherwise the hidden key of an ordinary
+  // table through whichever of `rowid`, `_rowid_` or `oid` no real column has
+  // taken. It is false for a view, for a `WITHOUT ROWID` table with no usable
+  // primary key, for a table that declares all three hidden-key names and has no
+  // key that cannot be NULL, and for any page whose sort column does not exist
+  // and whose object has no unique key. In those cases the rows are still
+  // readable, but the database promises nothing about which row lands on which
+  // page.
+  //
+  // Even a stable order is only stable while the data does not change: paging
+  // with LIMIT/OFFSET over a table another connection is writing to can still
+  // repeat or skip a row, because the offset counts rows that may have moved.
+  bool order_is_stable = true;
 
   // Row accessor mirroring ResultSet, used by the grid and the tests.
   [[nodiscard]] const std::vector<database::SqlValue>& row(std::size_t index) const {

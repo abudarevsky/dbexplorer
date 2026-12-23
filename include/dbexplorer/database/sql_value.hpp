@@ -51,4 +51,11 @@ class SqlValue {
   Storage storage_;
 };
 
+// Exact storage-class comparison: same type and same value, byte for byte.
+//
+// The display string is *not* a serialization (a BLOB renders as
+// "<BLOB n bytes>", a REAL is rounded), so anything that has to know whether a
+// stored value really changed compares the values themselves.
+[[nodiscard]] bool operator==(const SqlValue& left, const SqlValue& right);
+
 }  // namespace dbexplorer::database

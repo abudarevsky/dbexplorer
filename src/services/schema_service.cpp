@@ -124,10 +124,15 @@ models::TableSchema SchemaService::describe_table(const std::string& name) const
   }
 
   const auto definition =
-      database_.execute("SELECT sql FROM sqlite_master WHERE name = ?1",
+      database_.execute("SELECT type, sql FROM sqlite_master WHERE name = ?1",
                         {database::SqlValue{name}});
   if (!definition.empty() && !definition.row(0).empty()) {
-    schema.sql = definition.row(0)[0].to_display_string();
+    // `type` is `table`, `view`, `index` or `trigger`; the pager needs to know
+    // which one it is holding, because a view has no rowid to order by.
+    schema.is_view = definition.row(0)[0].to_display_string() == "view";
+    if (definition.row(0).size() > 1) {
+      schema.sql = definition.row(0)[1].to_display_string();
+    }
   }
 
   // `WITHOUT ROWID` appears in the CREATE statement; the PRAGMA interface has
@@ -220,6 +225,35 @@ bool SchemaService::has_unique_index_on(const std::string& table,
       found.push_back(column_row[2].to_display_string());
     }
     if (found == columns) return true;
+  }
+  return false;
+}
+
+namespace {
+
+// SQLite compares object names in a foreign key case-insensitively (ASCII
+// folding), and the cache must not treat "T" and "t" as different targets.
+[[nodiscard]] bool same_identifier(const std::string& left, const std::string& right) {
+  if (left.size() != right.size()) return false;
+  for (std::size_t i = 0; i < left.size(); ++i) {
+    const char a = left[i];
+    const char b = right[i];
+    const char fa = (a >= 'a' && a <= 'z') ? static_cast<char>(a - 32) : a;
+    const char fb = (b >= 'a' && b <= 'z') ? static_cast<char>(b - 32) : b;
+    if (fa != fb) return false;
+  }
+  return true;
+}
+
+}  // namespace
+
+bool SchemaService::is_referenced_by_foreign_key(const std::string& table) const {
+  for (const auto& object : list_tables()) {
+    if (same_identifier(object.name, table)) continue;
+    const auto schema = describe_table(object.name);
+    for (const auto& key : schema.foreign_keys) {
+      if (same_identifier(key.referenced_table, table)) return true;
+    }
   }
   return false;
 }

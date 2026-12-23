@@ -1,5 +1,11 @@
 # Phase 12 — reproducible verification and maintenance
 
+> **Correction (phase 15).** Fixtures were not fully isolated and history was not
+> concurrent-safe at the time this note was written. Query history could be
+> overwritten by a second instance, an unreadable file was replaced rather than
+> reported, recovery copies shared one fixed name, and test runs left files in the
+> temporary directory. All three are addressed in `phase-15/notes.md`.
+
 Scope from the plan (R17): make verification repeatable instead of dependent on
 whoever happens to be at the keyboard. Isolated fixtures, atomic history
 persistence, a command line that is parsed before anything is opened, and build

@@ -50,7 +50,7 @@ export PATH="$HOME/.local/tools/cmake-3.31.9-macos-universal/CMake.app/Contents/
 cmake -S . -B build -DCMAKE_PREFIX_PATH=/usr/local
 cmake --build build -j
 ctest --test-dir build --output-on-failure     # 62 test cases, 216 assertions
-./build/dbexplorer_tests
+./build/dbexplorer_tests   # historical: that target no longer exists; see docs/development.md
 
 # sanitizer configuration (documented here, required from Phase 7 on)
 cmake -S . -B build/sanitize -DCMAKE_PREFIX_PATH=/usr/local -DCMAKE_BUILD_TYPE=Debug \
@@ -82,12 +82,9 @@ transaction, Ctrl+C.
 
 ## Open issues
 
-1. **Ctrl+C is delivered as SIGINT, not as an FTXUI event.** Observed: the
-   process exits with signal 2 before `Event::Custom("\x03")` handling can run,
-   so the confirmation dialog is skipped. No committed data is at risk and SQLite
-   rolls the open transaction back at process death, but pending edits are lost
-   silently. Fixing it needs a signal-safe path into the UI loop; deferred rather
-   than papered over, and F10/`q` remain the supported quit keys.
+1. **Historical Ctrl+C failure (superseded 2026-12-22).** This phase observed
+   exit before confirmation. The current [real-loop tests](../development.md#the-exit-contract-as-measured)
+   distinguish the raw key byte from delivered SIGINT and cover both paths.
 2. **The locked-database acceptance case is covered only by the session and
    savepoint unit tests.** Creating a real `SQLITE_BUSY` fixture needs a second
    writer plus a short `busy_timeout`, which belongs with the Phase 12 test

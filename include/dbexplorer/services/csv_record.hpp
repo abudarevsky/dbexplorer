@@ -38,15 +38,22 @@ class CsvError : public std::runtime_error {
 
 // Limits that keep a hostile or corrupted file from exhausting memory.
 struct CsvReadOptions {
+  // Every byte consumed for one record counts, including delimiters, quote
+  // characters and newlines inside a quoted field: a line of thousands of commas
+  // is a hostile input even when its payload is tiny.
   std::size_t max_record_bytes = 8u * 1024u * 1024u;
   std::size_t max_field_bytes = 1u * 1024u * 1024u;
+  // Bounds the field vector, so a delimiter-heavy line fails before the record
+  // grows past what the caller is willing to hold.
+  std::size_t max_fields = 1024u;
 };
 
 // Stream reader for RFC 4180 flavoured CSV:
 //  - CRLF, LF and a lone CR all end a record,
 //  - a quoted field may contain newlines, commas and doubled quotes,
 //  - a final record without a trailing newline is returned,
-//  - completely blank lines are skipped,
+//  - completely blank lines are skipped: a blank line is not a record, so
+//    a single empty column must be exported quoted as an empty field,
 //  - malformed quoting is reported instead of being guessed at.
 class CsvRecordReader {
  public:

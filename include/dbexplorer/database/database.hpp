@@ -6,12 +6,35 @@
 #include <string_view>
 #include <vector>
 
+#include "dbexplorer/database/prepared_statement.hpp"
 #include "dbexplorer/database/result_set.hpp"
 #include "dbexplorer/database/row_cursor.hpp"
 #include "dbexplorer/database/script_scanner.hpp"
 #include "dbexplorer/database/sql_value.hpp"
 
 namespace dbexplorer::database {
+
+// Optional instrumentation seam for the render boundary.
+//
+// The UI must not reach the database while it draws a frame, and a metadata-cache
+// counter cannot prove that: a direct, uncached call would be invisible to it.
+// An observer attached to a connection is told about every statement that
+// connection is asked to run or compile, so a caller can assert that a frame
+// issued none. The core decides nothing from it; it only reports.
+//
+// The observer must outlive the database it is attached to and must not query the
+// same connection from inside `on_statement`.
+class StatementActivityObserver {
+ public:
+  StatementActivityObserver() = default;
+  virtual ~StatementActivityObserver();
+  StatementActivityObserver(const StatementActivityObserver&) = delete;
+  StatementActivityObserver& operator=(const StatementActivityObserver&) = delete;
+
+  // `operation` names the entry point that was reached (`scan`, `prepare`, `run`,
+  // `open_script`, `in_transaction`) and `sql` the statement text involved.
+  virtual void on_statement(const std::string& operation, const std::string& sql) = 0;
+};
 
 // Backend independent database interface.
 //
@@ -45,6 +68,10 @@ class Database {
   virtual ResultSet execute(const std::string& sql,
                             const std::vector<SqlValue>& params = {}) = 0;
 
+  // Prepares one statement for repeated runs with different parameters. The
+  // single-statement rules of `execute` apply here as well.
+  [[nodiscard]] virtual std::unique_ptr<PreparedStatement> prepare(const std::string& sql) = 0;
+
   // Starts a lazy scan of one statement. The returned cursor holds the prepared
   // statement until it is destroyed, so it must outlive the loop that uses it.
   [[nodiscard]] virtual std::unique_ptr<RowCursor> scan(
@@ -58,12 +85,24 @@ class Database {
       std::string sql) const = 0;
 
   // Rows affected by the last data-modifying statement.
-  [[nodiscard]] long long changes() const noexcept { return changes_; }
+  [[nodiscard]] long long changes() const noexcept {
+    return changes_ != nullptr ? *changes_ : 0;
+  }
 
   // True while the connection has a transaction open. This reflects the real
   // backend state, so a COMMIT that failed and rolled itself back is reported
   // correctly instead of relying on a bookkeeping flag.
   [[nodiscard]] virtual bool in_transaction() const noexcept = 0;
+
+  // Instruments this connection: every statement it runs or compiles is reported
+  // to `observer`. Passing null removes the report. Set before the connection is
+  // used, and the observer must outlive the database.
+  void set_activity_observer(StatementActivityObserver* observer) noexcept {
+    activity_observer_ = observer;
+  }
+  [[nodiscard]] StatementActivityObserver* activity_observer() const noexcept {
+    return activity_observer_;
+  }
 
   // Transaction helpers built on top of execute(). Prefer TransactionSession
   // for anything user visible: it also tracks who owns the transaction.
@@ -77,11 +116,22 @@ class Database {
   void set_path(std::filesystem::path path);
   void set_changes(long long changes);
 
+  // Reports statements to an attached observer. Not owned.
+  void record_activity(const char* operation, const std::string& sql) const {
+    if (activity_observer_ != nullptr) activity_observer_->on_statement(operation, sql);
+  }
+
   bool is_open_ = false;
   std::filesystem::path path_;
+  StatementActivityObserver* activity_observer_ = nullptr;
   // Bookkeeping: it changes while statements run, including through a const
   // `scan()`, so it is mutable.
-  mutable long long changes_ = 0;
+  //
+  // It is shared rather than held by value because a cursor records the count
+  // when it finishes, and a cursor may outlive the database that produced it:
+  // a plain member would mean a callback into a destroyed object. The shared
+  // cell outlives both, so the write is always to live memory.
+  mutable std::shared_ptr<long long> changes_ = std::make_shared<long long>(0);
 };
 
 // Factory for the SQLite backend; returns a concrete `Database`.

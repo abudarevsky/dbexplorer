@@ -19,6 +19,22 @@ namespace dbexplorer_test {
 
 // Unique temporary path helper: the name is unique per process and per run, so
 // two test processes can run at the same time without sharing a file.
+// Removes what a service leaves beside a file it owns: SQLite sidecars, the
+// history lock file and the recovery copies of an unreadable history file. A
+// guard that only removed the one path it was given let hundreds of these pile up
+// in the temporary directory across runs.
+inline void remove_service_sidecars(const std::filesystem::path& path) {
+  std::error_code code;
+  for (const char* suffix : {"-wal", "-shm", "-journal", ".lock"}) {
+    std::filesystem::remove(path.string() + suffix, code);
+  }
+  for (std::size_t attempt = 1; attempt <= 32; ++attempt) {
+    const auto recovered = path.string() + ".corrupt-" + std::to_string(attempt);
+    if (!std::filesystem::exists(recovered, code)) break;
+    std::filesystem::remove(recovered, code);
+  }
+}
+
 [[nodiscard]] inline std::filesystem::path unique_temp_path(std::string name) {
   static std::atomic<std::size_t> counter{0};
   const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
@@ -28,6 +44,34 @@ namespace dbexplorer_test {
           std::to_string(counter.fetch_add(1)) + "_" + std::move(name));
 }
 
+
+// Query-history file for a UI test. The app writes query history wherever it is
+// pointed; giving every test its own path keeps the suite from writing the user's
+// real history file.
+[[nodiscard]] inline std::filesystem::path isolated_history_path(
+    const std::filesystem::path& database) {
+  // Derived from the database file name rather than wrapped in another
+  // `unique_temp_path`: the database name is already unique per process and per
+  // run, and a predictable name means `TempDatabase` can remove this file (and
+  // the lock and recovery copies beside it) when the test ends.
+  return database.parent_path() / (database.stem().string() + "_history.json");
+}
+
+
+// Removes a temporary database and everything beside it: the SQLite sidecars and
+// the isolated query-history file derived from the database name. `TempDatabase`
+// calls this from its destructor for the lifetime it owns; a fixture that must
+// also survive an abnormal exit calls the same function from an `atexit` backstop
+// instead of duplicating the list of names.
+inline void remove_temp_database_files(const std::filesystem::path& database) {
+  std::error_code code;
+  for (const char* suffix : {"", "-wal", "-shm", "-journal"}) {
+    std::filesystem::remove(database.string() + suffix, code);
+  }
+  const auto history = isolated_history_path(database);
+  std::filesystem::remove(history, code);
+  remove_service_sidecars(history);
+}
 
 // RAII temporary SQLite database.
 //
@@ -68,12 +112,12 @@ class TempDatabase {
   void execute(const std::string& sql) { database_->execute(sql); }
 
  private:
-  void remove_files() {
-    std::error_code code;
-    for (const char* suffix : {"", "-wal", "-shm", "-journal"}) {
-      std::filesystem::remove(path_.string() + suffix, code);
-    }
-  }
+  // UI tests point the app at `isolated_history_path(path_)`, which is derived
+  // from this file's name and is otherwise never guarded: without this the suite
+  // left one history file and one lock file per test in the temporary directory,
+  // and a full run left the user's own history untouched but the directory full
+  // of debris. The removal list itself is shared with the `atexit` backstops.
+  void remove_files() { remove_temp_database_files(path_); }
 
   std::filesystem::path path_;
   std::unique_ptr<dbexplorer::database::Database> database_;
@@ -108,6 +152,8 @@ class FileGuard {
     if (path_.empty()) return;
     std::error_code code;
     std::filesystem::remove_all(path_, code);
+    // The query history keeps a lock file and recovery copies next to itself.
+    remove_service_sidecars(path_);
   }
 
   std::filesystem::path path_;
@@ -183,6 +229,12 @@ class CountingDatabase final : public dbexplorer::database::Database {
       const std::vector<dbexplorer::database::SqlValue>& params = {}) override {
     record(sql);
     return inner_.scan(sql, params);
+  }
+
+  [[nodiscard]] std::unique_ptr<dbexplorer::database::PreparedStatement> prepare(
+      const std::string& sql) override {
+    record(sql);
+    return inner_.prepare(sql);
   }
 
   [[nodiscard]] bool in_transaction() const noexcept override { return inner_.in_transaction(); }

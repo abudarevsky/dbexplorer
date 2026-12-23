@@ -2,6 +2,7 @@
 
 #include <cstddef>
 #include <memory>
+#include <functional>
 #include <filesystem>
 #include <string>
 #include <vector>
@@ -25,10 +26,46 @@ struct TransferResult {
   std::size_t rows_attempted = 0;
   // Problems that were reported to the user; empty means success.
   std::vector<std::string> warnings;
+  // Set when and only when the target was refused because an ordinary file is
+  // already there and no overwrite was authorized. It is a question for the
+  // user, not a failure, and the caller decides from this field instead of
+  // reading the warning text. A protected target (the open database, a sidecar,
+  // a protected path, an unwritable directory) never sets it: no confirmation
+  // could make those safe.
+  bool overwrite_requested = false;
+  // Which kind of refusal happened, so the caller can present a hard refusal as
+  // a hard refusal. `TargetRefusal::None` means nothing was refused.
+  TargetRefusal refusal = TargetRefusal::None;
+  // True once the target holds the new content. Independent of `failed()`: an
+  // export can be published *and* still have something to report.
+  bool published = false;
+  // True when a temporary file this operation owned could not be removed.
+  bool cleanup_failed = false;
+  // The exact path of that temporary, when `cleanup_failed` is set. Reporting it
+  // is the difference between "a file was left behind" and a promise that the
+  // directory is clean.
+  std::filesystem::path retained_temporary;
+  // Why the removal was refused, when it was.
+  std::string cleanup_error;
   // True when the operation stopped because a cancellation token was set. It is
-  // a separate fact from failure: a cancelled import committed nothing on
-  // purpose, and a cancelled export left a partial file behind on purpose.
+  // a separate fact from failure: a cancelled import commits nothing, and a
+  // cancelled export publishes nothing — the target keeps its previous content.
+  // A caller must read it together with `published`: the two cannot both describe
+  // a file, and only `cancelled` means nothing became visible.
   bool cancelled = false;
+  // Set when an export published its file and a cancellation arrived too late to
+  // be honoured: `published` stays true and `cancelled` stays false, because
+  // `cancelled` promises nothing was published. Mirrors
+  // `cancelled_after_commit` on the import side; a caller that reads only the
+  // worker's cancellation flag would tell the user nothing was published about a
+  // file that is there.
+  bool cancelled_after_publish = false;
+  // Set when an import did commit and a cancellation arrived too late to be
+  // rolled back: `rows` are in the database and `cancelled` stays false, because
+  // `cancelled` promises nothing was committed. A caller that reads only the
+  // worker's cancellation flag confuses the two and tells the user that a
+  // committed import was undone.
+  bool cancelled_after_commit = false;
   [[nodiscard]] bool failed() const { return !warnings.empty() || cancelled; }
 };
 
@@ -55,6 +92,15 @@ struct CsvImportOptions {
   // Checked between records. Setting it stops the import, which then rolls the
   // whole file back instead of leaving a partial table behind.
   std::shared_ptr<CancellationToken> cancellation = make_cancellation_token();
+
+  // Called after every record the import inserted, with the number attempted so
+  // far. It runs on the importing thread and may not throw. Cancelling from
+  // inside it stops the import at a known row instead of at a timing guess.
+  std::function<void(std::size_t rows_attempted)> on_progress;
+
+  // Opt-in fault injection for the failure paths (see transfer_faults.hpp).
+  // Never installed by the application; it stays null in production.
+  const TransferFaultSeams* faults = nullptr;
 };
 
 // CSV / JSON export and CSV import.
@@ -67,7 +113,8 @@ class ExportService {
   explicit ExportService(database::Database& database) : database_(database) {}
 
   // Writes a result page (as produced by the data viewer or the SQL editor) to
-  // a CSV or JSON file.
+  // a CSV or JSON file. Cancellation is checked before the first row, between
+  // rows and once more at the last reversible point before publication.
   //
   // Fidelity, stated instead of implied:
   //  - CSV has no type information: NULL and the empty string are both written
@@ -78,9 +125,10 @@ class ExportService {
   //    (reversible), REALs are written at round-trip precision. Duplicate column
   //    names are refused rather than silently collapsing into one key.
   //
-  // The file is written to a temporary sibling, flushed and closed successfully,
-  // and only then moved into place, so a failure never leaves a half written or
-  // destroyed target.
+  // The file is written to a temporary sibling that is created exclusively (an
+  // existing file is never truncated), flushed and closed successfully, and only
+  // then published. Publication re-checks the target and, without overwrite
+  // permission, refuses to replace a file that appeared during the export.
   [[nodiscard]] TransferResult write_csv(const services::PageResult& page,
                                          const std::filesystem::path& target,
                                          const ExportOptions& options = {}) const;
@@ -110,6 +158,12 @@ class ExportService {
  private:
   database::Database& database_;
 };
+
+// One sentence describing what a finished transfer actually did, built from the
+// outcome fields rather than from warning text: it says whether the target was
+// published, and when a temporary had to stay behind it names that exact file
+// instead of claiming the directory is clean.
+[[nodiscard]] std::string describe_transfer_outcome(const TransferResult& result);
 
 // Exposed for tests and reuse: splits one CSV line into fields.
 [[nodiscard]] std::vector<std::string> parse_csv_line(std::string_view line);

@@ -20,6 +20,8 @@ bool wide_code_point(unsigned int code) {
          || (code >= 0xFE30 && code <= 0xFE4F)  // CJK compatibility forms
          || (code >= 0xFF00 && code <= 0xFF60)  // fullwidth forms
          || (code >= 0xFFE0 && code <= 0xFFE6)
+         || (code >= 0x2600 && code <= 0x27BF)  // misc symbols and dingbats
+         || (code >= 0x2B00 && code <= 0x2BFF)  // arrows and stars used as emoji
          || (code >= 0x1F300 && code <= 0x1F64F)  // emoji
          || (code >= 0x1F900 && code <= 0x1F9FF)
          || (code >= 0x20000 && code <= 0x2FFFD);
@@ -54,11 +56,22 @@ int decode(std::string_view text, std::size_t offset, std::size_t& length) {
   if (code == 0x0300 || (code >= 0x0300 && code <= 0x036F)) return 0;
   if (code == 0x200B || code == 0x200D || code == 0xFEFF) return 0;
   if (code == 0x20E3) return 0;  // variation selector-16 (emoji keys)
+  if (code == 0xFE0F) return 0;  // variation selector-16: selects emoji style
   if ((code >= 0x1F3FB && code <= 0x1F3FF)) return 0;  // skin tone modifiers
   return wide_code_point(code) ? 2 : 1;
 }
 
 }  // namespace
+
+std::size_t code_point_length(std::string_view text, std::size_t offset) {
+  if (offset >= text.size()) return 0;
+  std::size_t length = 0;
+  decode(text, offset, length);
+  // `decode` reports one byte for a truncated sequence so the caller always
+  // makes progress; clamp so a cut never runs past the end.
+  if (length == 0 || offset + length > text.size()) length = 1;
+  return length;
+}
 
 int cell_width_at(std::string_view text, std::size_t offset) {
   if (offset >= text.size()) return 0;
@@ -97,6 +110,12 @@ std::string fit_to_cells(std::string_view text, std::size_t cells, bool align_ri
     // Truncating with an ellipsis keeps the fact that content is missing.
     if (cells <= 1) return std::string(cells, '.');
     out = truncate_to_cells(text, cells - 1) + "~";
+    // A two-cell glyph does not fit in the room the ellipsis leaves, so the
+    // truncated prefix can be one cell short: `界界` in two cells used to come
+    // back as a single `~`, which pushed every later column one cell left. The
+    // column boundary has to be exact whatever the content did.
+    const std::size_t produced = text_cells(out);
+    if (produced < cells) out += std::string(cells - produced, ' ');
     return out;
   }
   out = std::string{text};

@@ -2,6 +2,13 @@
 
 Status: complete. Normal and sanitizer gates green: 114 test cases, 523 assertions.
 
+> **Correction (phase 13).** This phase's "complete" label did not survive
+> review. Result navigation, modal routing and change attribution were only
+> partly right: edits were still addressable by position, overlays leaked keys
+> between panes, and "did this statement modify anything" was guessed from the
+> first keyword. What was actually fixed is recorded in `phase-13/notes.md` and
+> `phase-16/notes.md`.
+
 ## What changed
 
 ### Script boundaries belong to the backend

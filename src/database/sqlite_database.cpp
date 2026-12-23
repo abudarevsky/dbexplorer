@@ -2,10 +2,11 @@
 
 #include <sqlite3.h>
 
-#include <functional>
+#include <limits>
 #include <utility>
 
 #include "dbexplorer/database/database_error.hpp"
+#include "dbexplorer/database/progress_probe.hpp"
 #include "dbexplorer/database/result_set.hpp"
 #include "dbexplorer/database/row_cursor.hpp"
 #include "dbexplorer/database/sql_value.hpp"
@@ -13,6 +14,23 @@
 namespace dbexplorer::database {
 
 namespace {
+
+// Progress-handler trampoline for `set_interruption_flag`: the context is the
+// installed cancellation flag. SQLite calls this every N virtual machine steps
+// while a statement runs, on the thread that steps the statement. Returning
+// non-zero is what makes SQLite abort that statement with SQLITE_INTERRUPT.
+//
+// The optional probe below is the test seam documented in
+// `progress_probe.hpp`: null in production, and the only way a test can observe
+// that a statement is genuinely stepping. It runs before the flag is read, so a
+// cancellation requested from inside the probe interrupts the statement at this
+// very progress point instead of one poll later.
+int interruption_trampoline(void* context) {
+  const auto* flag = static_cast<const std::atomic<bool>*>(context);
+  const auto& probe = detail::thread_progress_probe();
+  if (probe) probe();
+  return (flag != nullptr && flag->load(std::memory_order_relaxed)) ? 1 : 0;
+}
 
 // RAII wrapper around a prepared statement: finalises on every exit path.
 class Statement {
@@ -33,6 +51,11 @@ class Statement {
 
   [[nodiscard]] sqlite3_stmt* get() const noexcept { return stmt_; }
 
+  // Deliberately no `release()`: handing the raw pointer to code that can still
+  // throw (an allocation, a constructor, a string copy) is what leaked a
+  // statement. Ownership moves into the next owner instead, and a `Statement`
+  // that is never handed anywhere finalises itself.
+
   void reset() noexcept {
     if (stmt_ != nullptr) {
       sqlite3_finalize(stmt_);
@@ -42,6 +65,65 @@ class Statement {
 
  private:
   sqlite3_stmt* stmt_ = nullptr;
+};
+
+// How many rows one statement modified, decided from the backend rather than
+// from the statement's text. Every path that runs a statement -- `execute()`,
+// a `scan()` cursor and `RepeatStatement::run()` -- measures through this one
+// class, so the three cannot disagree.
+//
+// `sqlite3_changes()` describes only the most recently completed
+// INSERT/UPDATE/DELETE: after a SELECT, a DDL statement, EXPLAIN, PRAGMA or
+// transaction control it still holds the *previous* statement's number, so
+// copying it reports a write that never happened. Reading the leading keyword of
+// the SQL text does not repair that: `; CREATE TABLE u(v)`, a leading comment or
+// `WITH ... INSERT` hide the real statement behind the token that was read.
+//
+// Two backend facts settle it, both read around the statement itself:
+//
+// - `sqlite3_stmt_readonly()` is SQLite's own answer to "can this statement
+//   modify anything". A read-only statement reports zero whatever a counter says,
+//   which also keeps another statement's rows out of the count when two scans of
+//   one connection are interleaved.
+// - `sqlite3_total_changes64()` counts every row this connection's
+//   INSERT/UPDATE/DELETE statements wrote, triggers included, and no other kind
+//   of statement touches it. Its difference across one statement is therefore
+//   that statement's own count: zero for DDL, EXPLAIN, VACUUM, PRAGMA and
+//   transaction control, exact for `WITH ... INSERT` and `... RETURNING`.
+//
+// The measurement belongs to one statement on one thread: `start()` immediately
+// before its first step, `finish()` after its last.
+class ChangeAttribution {
+ public:
+  ChangeAttribution() = default;
+  ChangeAttribution(const ChangeAttribution&) = delete;
+  ChangeAttribution& operator=(const ChangeAttribution&) = delete;
+
+  void start(sqlite3* handle, sqlite3_stmt* statement) noexcept {
+    handle_ = handle;
+    baseline_ = sqlite3_total_changes64(handle);
+    readonly_ = sqlite3_stmt_readonly(statement) != 0;
+    started_ = true;
+  }
+
+  // The rows the started statement modified. Reading it twice, or reading it
+  // without a matching `start()`, reports zero instead of a stale number.
+  [[nodiscard]] long long finish() noexcept {
+    if (!started_ || handle_ == nullptr) return 0;
+    started_ = false;
+    if (readonly_) return 0;
+    const sqlite3_int64 written = sqlite3_total_changes64(handle_) - baseline_;
+    if (written <= 0) return 0;
+    constexpr auto kLargest = static_cast<sqlite3_int64>(std::numeric_limits<long long>::max());
+    return written > kLargest ? std::numeric_limits<long long>::max()
+                              : static_cast<long long>(written);
+  }
+
+ private:
+  sqlite3* handle_ = nullptr;
+  sqlite3_int64 baseline_ = 0;
+  bool readonly_ = true;
+  bool started_ = false;
 };
 
 // True when nothing but whitespace remains, so a trailing `;` (or a trailing
@@ -84,6 +166,18 @@ bool is_blank_statement(const std::string& sql) {
 
 [[noreturn]] void throw_sql_error(sqlite3* handle, const std::string& sql, int error_code);
 
+// SQLite's C API takes lengths as `int`. A size larger than that would narrow
+// silently into a negative or truncated length, so it is refused up front instead.
+[[nodiscard]] int checked_length(std::size_t size, const char* what) {
+  constexpr auto kLargest = static_cast<std::size_t>(std::numeric_limits<int>::max());
+  if (size > kLargest) {
+    throw DatabaseError(std::string{what} + " is too large for the SQLite interface (" +
+                            std::to_string(size) + " bytes)",
+                        SQLITE_TOOBIG);
+  }
+  return static_cast<int>(size);
+}
+
 // Binds one SqlValue, reporting the bind result instead of ignoring it.
 void bind_value(sqlite3_stmt* stmt, int index, const SqlValue& value) {
   int rc = SQLITE_OK;
@@ -99,7 +193,8 @@ void bind_value(sqlite3_stmt* stmt, int index, const SqlValue& value) {
       break;
     case SqlType::Text: {
       const auto& text = std::get<std::string>(value.storage());
-      rc = sqlite3_bind_text(stmt, index, text.data(), static_cast<int>(text.size()),
+      rc = sqlite3_bind_text(stmt, index, text.data(),
+                             checked_length(text.size(), "A text value"),
                              SQLITE_TRANSIENT);
       break;
     }
@@ -110,7 +205,8 @@ void bind_value(sqlite3_stmt* stmt, int index, const SqlValue& value) {
       static const std::uint8_t kEmptyByte = 0;
       const std::uint8_t* payload =
           blob.empty() ? &kEmptyByte : blob.data();
-      rc = sqlite3_bind_blob(stmt, index, payload, static_cast<int>(blob.size()),
+      rc = sqlite3_bind_blob(stmt, index, payload,
+                             checked_length(blob.size(), "A blob value"),
                              SQLITE_TRANSIENT);
       break;
     }
@@ -164,20 +260,39 @@ SqlValue column_value(sqlite3_stmt* stmt, int index) {
 
 }  // namespace
 
-void SqliteDatabase::HandleDeleter::operator()(sqlite3* handle) const noexcept {
+namespace detail {
+
+Connection::Connection(sqlite3* handle) : handle_(handle) {}
+
+Connection::~Connection() { close(); }
+
+void Connection::close() noexcept {
+  if (closed_) return;
+  closed_ = true;
+  // `sqlite3_close_v2` is the close that a statement handed out earlier can
+  // survive: while a prepared statement is still unfinalised the connection is
+  // marked as a zombie and its memory is released when that statement goes. The
+  // statements that are still around refuse to step (see `ScanCursor` and
+  // `RepeatStatement`), so what remains of the connection is exactly the
+  // finalisation of the statement that kept it alive.
+  sqlite3* handle = std::exchange(handle_, nullptr);
   if (handle != nullptr) sqlite3_close_v2(handle);
 }
+
+}  // namespace detail
 
 SqliteDatabase::SqliteDatabase() = default;
 
 SqliteDatabase::~SqliteDatabase() {
-  // The unique_ptr deleter is the single owner that closes the handle.
+  // Closing here releases the database's reference. A statement handed out
+  // earlier still refers to the connection, which is what keeps it finalisable.
   close();
 }
 
 SqliteDatabase::SqliteDatabase(SqliteDatabase&& other) noexcept
-    : Database(std::move(other)), handle_(std::exchange(other.handle_, nullptr)) {
-  // The moved-from object must not try to close the transferred handle.
+    : Database(std::move(other)),
+      connection_(std::exchange(other.connection_, nullptr)) {
+  // The moved-from object must not try to close the transferred connection.
   set_open(other.is_open());
   other.set_open(false);
   other.path_.clear();
@@ -186,7 +301,7 @@ SqliteDatabase::SqliteDatabase(SqliteDatabase&& other) noexcept
 SqliteDatabase& SqliteDatabase::operator=(SqliteDatabase&& other) noexcept {
   if (this != &other) {
     close();
-    handle_ = std::exchange(other.handle_, nullptr);
+    connection_ = std::exchange(other.connection_, nullptr);
     Database::operator=(std::move(other));
     other.set_open(false);
     other.path_.clear();
@@ -211,7 +326,16 @@ void SqliteDatabase::open(const std::filesystem::path& path, bool read_only) {
     if (handle != nullptr) sqlite3_close_v2(handle);
     throw DatabaseError("Failed to open " + target + ": " + message, rc);
   }
-  handle_ = std::unique_ptr<sqlite3, HandleDeleter>(handle);
+  // The handle is raw from here, so the transfer into the shared owner is
+  // guarded: a failing allocation must not leave an open connection behind.
+  std::shared_ptr<detail::Connection> connection;
+  try {
+    connection = std::make_shared<detail::Connection>(handle);
+  } catch (...) {
+    sqlite3_close_v2(handle);
+    throw;
+  }
+  connection_ = std::move(connection);
   // SQLite only returns extended result codes (SQLITE_CONSTRAINT_UNIQUE,
   // SQLITE_BUSY_SNAPSHOT, ...) when they are explicitly enabled; without this
   // every constraint failure collapses to SQLITE_CONSTRAINT.
@@ -231,85 +355,186 @@ void SqliteDatabase::open(const std::filesystem::path& path, bool read_only) {
 }
 
 void SqliteDatabase::close() {
-  // Releasing the handle is the only close path; repeated calls are no-ops.
-  handle_.reset();
+  // Closing the connection is the only close path; repeated calls are no-ops.
+  // Statements this database already handed out keep the connection alive until
+  // they are finalised, and refuse to step from now on.
+  if (connection_ != nullptr) {
+    connection_->close();
+    connection_.reset();
+  }
   set_open(false);
-  changes_ = 0;
+  // Not `changes_ = 0`: that literal is a null pointer constant, so it would
+  // empty the shared cell instead of resetting the count.
+  set_changes(0);
 }
 
 namespace {
 
 // Cursor implementation: owns the prepared statement and steps it lazily.
+//
+// It refers to its connection through a shared owner rather than a raw pointer,
+// and to the change count through the shared cell it was created with, so
+// destroying it after the database that produced it is a plain destruction: the
+// statement is finalised while the connection memory it needs is still there.
 class ScanCursor final : public RowCursor {
  public:
-  ScanCursor(sqlite3* handle, sqlite3_stmt* stmt, std::vector<ColumnMeta> columns)
-      : handle_(handle), stmt_(stmt) {
+  ScanCursor(std::shared_ptr<detail::Connection> connection, Statement statement,
+             std::vector<ColumnMeta> columns, std::shared_ptr<long long> changes,
+             std::string sql)
+      : connection_(std::move(connection)),
+        statement_(std::move(statement)),
+        changes_(std::move(changes)),
+        sql_(std::move(sql)) {
     // Assigned in the body: the column list belongs to the cursor base class.
     columns_ = std::move(columns);
   }
 
   bool next(std::vector<SqlValue>& row) override {
-    if (done_) return false;
+    // A moved-from cursor holds nothing: it reports no rows rather than stepping
+    // an empty statement.
+    if (done_ || statement_.get() == nullptr) return false;
+    sqlite3* handle = live_handle();
+    if (!measured_) {
+      // Measured from this statement's own first step, so a cursor that is opened
+      // and drained later cannot inherit the count of a write that happened in
+      // between.
+      measured_ = true;
+      attribution_.start(handle, statement_.get());
+    }
     while (true) {
-      const int rc = sqlite3_step(stmt_.get());
+      const int rc = sqlite3_step(statement_.get());
       if (rc == SQLITE_ROW) {
-        const int count = sqlite3_column_count(stmt_.get());
+        const int count = sqlite3_column_count(statement_.get());
         row.clear();
         row.reserve(static_cast<std::size_t>(count));
-        for (int i = 0; i < count; ++i) row.push_back(column_value(stmt_.get(), i));
+        for (int i = 0; i < count; ++i) row.push_back(column_value(statement_.get(), i));
         return true;
       }
-      if (rc == SQLITE_DONE) {
-        done_ = true;
-        if (on_finish_) on_finish_();
-        return false;
-      }
       done_ = true;
-      if (on_finish_) on_finish_();
-      throw_sql_error(handle_, sql_, rc);
+      // Reached on both SQLITE_DONE and a step error: a statement that failed
+      // part way through may still have written rows, and that is what is
+      // recorded rather than the count of whatever ran before it.
+      record_changes();
+      if (rc == SQLITE_DONE) return false;
+      throw_sql_error(handle, sql_, rc);
     }
   }
 
-  std::string sql_;
-  // Called once the statement is finished, so a caller that uses `scan()`
-  // directly still gets a correct change count.
-  std::function<void()> on_finish_;
-
  private:
-  sqlite3* handle_;
-  Statement stmt_;
-  bool done_ = false;
-};
-
-}  // namespace
-
-namespace {
-// Defined below with the other statement helpers.
-std::string leading_keyword(std::string_view sql);
-}  // namespace
-
-std::unique_ptr<RowCursor> SqliteDatabase::scan(const std::string& sql,
-                                                const std::vector<SqlValue>& params) {
-  if (handle_ == nullptr || !is_open_) {
-    throw DatabaseError("Database is not open", SQLITE_MISUSE);
-  }
-  if (is_blank_statement(sql)) {
-    throw DatabaseError("No SQL statement to execute (empty or comment only)",
+  // A cursor is readable only while the database that produced it is open. Once
+  // it is closed or gone, stepping would touch a released handle, so the refusal
+  // is explicit and deterministic: a DatabaseError with SQLITE_MISUSE, and the
+  // cursor stays finished. Destroying the cursor is still supported.
+  [[nodiscard]] sqlite3* live_handle() {
+    if (connection_ != nullptr && connection_->is_open()) return connection_->handle();
+    done_ = true;
+    throw DatabaseError("This cursor came from a database that is closed or gone; it can "
+                        "only be destroyed from here on",
                         SQLITE_MISUSE);
   }
 
-  const char* tail = nullptr;
-  sqlite3_stmt* raw_stmt = nullptr;
-  const int prepare_rc =
-      sqlite3_prepare_v2(handle_.get(), sql.c_str(), static_cast<int>(sql.size()), &raw_stmt,
-                         &tail);
-  if (prepare_rc != SQLITE_OK) {
-    if (raw_stmt != nullptr) sqlite3_finalize(raw_stmt);
-    throw_sql_error(handle_.get(), sql, prepare_rc);
+  void record_changes() {
+    const long long changed = attribution_.finish();
+    if (changes_ != nullptr) *changes_ = changed;
   }
 
-  // The API executes exactly one statement: anything executable left over is
-  // rejected instead of dropped, a trailing `;` or comment is fine.
+  // Declared first so that the statement is finalised (members are destroyed in
+  // reverse declaration order) while the connection it belongs to is still owned.
+  std::shared_ptr<detail::Connection> connection_;
+  Statement statement_;
+  std::shared_ptr<long long> changes_;
+  std::string sql_;
+  ChangeAttribution attribution_;
+  bool done_ = false;
+  bool measured_ = false;
+};
+
+// A statement that is prepared once and run repeatedly with new parameters.
+//
+// Ownership and lifetime follow the same rules as `ScanCursor`: the statement
+// arrives already owned, the connection is shared, and a run is refused once the
+// database is closed or gone.
+class RepeatStatement final : public PreparedStatement {
+ public:
+  RepeatStatement(std::shared_ptr<detail::Connection> connection, Statement statement,
+                  std::string sql, int parameter_count, std::shared_ptr<long long> changes,
+                  database::StatementActivityObserver* observer)
+      : connection_(std::move(connection)),
+        statement_(std::move(statement)),
+        sql_(std::move(sql)),
+        parameter_count_(parameter_count),
+        changes_cell_(std::move(changes)),
+        observer_(observer) {}
+
+  void run(const std::vector<SqlValue>& values) override {
+    // Re-running a prepared statement is database work too: a frame that reached
+    // one of these has queried even though no `execute()` was called.
+    if (observer_ != nullptr) observer_->on_statement("run", sql_);
+    sqlite3* handle = live_handle();
+    // Reset and clear before binding: a value from the previous record must not
+    // survive into the next one, and a failure of the previous step must not
+    // leave the statement half-stepped.
+    sqlite3_reset(statement_.get());
+    sqlite3_clear_bindings(statement_.get());
+    if (values.size() != static_cast<std::size_t>(parameter_count_)) {
+      throw DatabaseError("The statement takes " + std::to_string(parameter_count_) +
+                              " parameter(s) but " + std::to_string(values.size()) +
+                              " were supplied",
+                          SQLITE_MISMATCH);
+    }
+    for (std::size_t i = 0; i < values.size(); ++i) {
+      bind_value(statement_.get(), static_cast<int>(i) + 1, values[i]);
+    }
+    // Measured around this run only. Copying `sqlite3_changes()` here reported
+    // the previous statement's rows: a prepared SELECT run after an INSERT
+    // announced the INSERT's count as its own.
+    attribution_.start(handle, statement_.get());
+    int rc = sqlite3_step(statement_.get());
+    // A statement that returns rows is stepped until SQLite says it is done.
+    while (rc == SQLITE_ROW) rc = sqlite3_step(statement_.get());
+    record_changes();
+    if (rc != SQLITE_DONE) throw_sql_error(handle, sql_, rc);
+  }
+
+ private:
+  [[nodiscard]] sqlite3* live_handle() {
+    if (connection_ != nullptr && connection_->is_open()) return connection_->handle();
+    throw DatabaseError("This statement came from a database that is closed or gone; it "
+                        "cannot be run from here on",
+                        SQLITE_MISUSE);
+  }
+
+  // The count is reported twice on purpose: once as this statement's own result
+  // (`PreparedStatement::changes()`) and once into the cell the database reads
+  // through `Database::changes()`, so a prepared run and an `execute()` cannot
+  // report different numbers for the same statement.
+  std::int64_t record_changes() {
+    const long long changed = attribution_.finish();
+    if (changes_cell_ != nullptr) *changes_cell_ = changed;
+    const std::int64_t stored = static_cast<std::int64_t>(changed);
+    set_changes(stored);
+    return stored;
+  }
+
+  // Declared first so the statement is finalised while the connection is owned.
+  std::shared_ptr<detail::Connection> connection_;
+  Statement statement_;
+  std::string sql_;
+  int parameter_count_ = 0;
+  std::shared_ptr<long long> changes_cell_;
+  ChangeAttribution attribution_;
+  // Not owned: the connection outlives the statement's runs, and the observer is
+  // the caller's instrumentation seam (see `StatementActivityObserver`).
+  database::StatementActivityObserver* observer_ = nullptr;
+};
+
+// Rejects a statement with executable SQL left over. A trailing `;` or comment
+// is fine; a second statement is not, because the caller asked for one.
+//
+// `tail` is SQLite's "first unused character" pointer and is null when the whole
+// text was consumed, so it is taken as a pointer and checked here: building a
+// string view from a null pointer would call strlen(nullptr).
+void require_single_statement(const char* tail) {
   std::string_view remaining{tail != nullptr ? tail : ""};
   while (true) {
     remaining = strip_leading_sql_comments(remaining);
@@ -320,74 +545,122 @@ std::unique_ptr<RowCursor> SqliteDatabase::scan(const std::string& sql,
     break;
   }
   if (!only_whitespace(remaining)) {
-    throw DatabaseError("This API executes one statement at a time; more SQL follows the "
+    throw DatabaseError("This API works on one statement at a time; more SQL follows the "
                         "statement",
                         SQLITE_MISUSE);
   }
+}
 
-  const int expected = sqlite3_bind_parameter_count(raw_stmt);
-  if (static_cast<int>(params.size()) != expected) {
-    sqlite3_finalize(raw_stmt);
+}  // namespace
+
+std::unique_ptr<RowCursor> SqliteDatabase::scan(const std::string& sql,
+                                                const std::vector<SqlValue>& params) {
+  if (connection_ == nullptr || !is_open_) {
+    throw DatabaseError("Database is not open", SQLITE_MISUSE);
+  }
+  if (is_blank_statement(sql)) {
+    throw DatabaseError("No SQL statement to execute (empty or comment only)",
+                        SQLITE_MISUSE);
+  }
+  // `execute()` runs through here, so one report covers both entry points.
+  record_activity("scan", sql);
+
+  sqlite3* handle = connection_->handle();
+  // The length is checked before it reaches SQLite's `int` parameter, and the
+  // prepared statement is owned from the moment it exists: every rejection below
+  // (trailing SQL, a wrong parameter count, a bind failure, a failed allocation)
+  // finalises it exactly once, on the way out.
+  const int sql_length = checked_length(sql.size(), "The SQL statement");
+  const char* tail = nullptr;
+  sqlite3_stmt* raw_stmt = nullptr;
+  const int prepare_rc =
+      sqlite3_prepare_v2(handle, sql.c_str(), sql_length, &raw_stmt, &tail);
+  if (prepare_rc != SQLITE_OK) {
+    // SQLite leaves `raw_stmt` null on failure; the owner makes that a detail.
+    Statement prepared{raw_stmt};
+    throw_sql_error(handle, sql, prepare_rc);
+  }
+  Statement prepared{raw_stmt};
+  sqlite3_stmt* statement = prepared.get();
+
+  require_single_statement(tail);
+
+  const int expected = sqlite3_bind_parameter_count(statement);
+  if (params.size() != static_cast<std::size_t>(expected)) {
     throw DatabaseError("The statement takes " + std::to_string(expected) +
                             " parameter(s) but " + std::to_string(params.size()) +
                             " were supplied",
                         SQLITE_MISMATCH);
   }
   for (std::size_t i = 0; i < params.size(); ++i) {
-    // Binds happen before the cursor exists, so a failure finalises here.
-    try {
-      bind_value(raw_stmt, static_cast<int>(i) + 1, params[i]);
-    } catch (...) {
-      sqlite3_finalize(raw_stmt);
-      throw;
-    }
+    bind_value(statement, static_cast<int>(i) + 1, params[i]);
   }
 
   std::vector<ColumnMeta> columns;
-  const int column_count = sqlite3_column_count(raw_stmt);
+  const int column_count = sqlite3_column_count(statement);
   columns.reserve(static_cast<std::size_t>(column_count));
   for (int i = 0; i < column_count; ++i) {
-    const char* name = sqlite3_column_name(raw_stmt, i);
+    const char* name = sqlite3_column_name(statement, i);
     // sqlite3_column_decltype is the name that exists in every supported
     // SQLite release (newer versions alias it to sqlite3_column_declared_type).
-    const char* type = sqlite3_column_decltype(raw_stmt, i);
+    const char* type = sqlite3_column_decltype(statement, i);
     columns.push_back(ColumnMeta{
         .name = name != nullptr ? name : "",
         .declared_type = type != nullptr ? type : "",
     });
   }
 
-  auto cursor = std::make_unique<ScanCursor>(handle_.get(), raw_stmt, std::move(columns));
-  // Recording the change count when the statement finishes keeps `changes()`
-  // correct for callers that stream instead of using `execute()`.
-  // `sqlite3_changes` only describes INSERT/UPDATE/DELETE/REPLACE; for anything
-  // else it still holds the previous statement's count, which would be reported
-  // as if this statement had modified rows. Everything else records zero.
-  cursor->on_finish_ = [this, sql] {
-    const std::string keyword = leading_keyword(sql);
-    const bool modifies = keyword == "INSERT" || keyword == "UPDATE" ||
-                          keyword == "DELETE" || keyword == "REPLACE";
-    set_changes(modifies ? sqlite3_changes(handle_.get()) : 0);
-  };
-  cursor->sql_ = sql;
-  return cursor;
+  // The statement moves into the cursor instead of being released into a raw
+  // pointer: the by-value parameter owns it from the moment the argument list is
+  // built, so a failing allocation, a throwing constructor or a string copy that
+  // runs out of memory finalises the statement on the way out instead of leaking
+  // it (and with it the connection, because `sqlite3_close_v2` defers a handle
+  // that still has statements).
+  //
+  // The change count goes to the shared cell the database reads through
+  // `changes()`, not to the database: a cursor may outlive it, and the cell
+  // cannot.
+  return std::make_unique<ScanCursor>(connection_, std::move(prepared), std::move(columns),
+                                      changes_, std::string{sql});
 }
 
-namespace {
-
-// The leading keyword of a statement, with comments skipped. Used to decide
-// whether SQLite's change counter says anything about this statement at all.
-std::string leading_keyword(std::string_view sql) {
-  sql = strip_leading_sql_comments(sql);
-  const auto end = sql.find_first_of(" \t\r\n(");
-  std::string keyword{sql.substr(0, end)};
-  for (char& c : keyword) {
-    c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+std::unique_ptr<PreparedStatement> SqliteDatabase::prepare(const std::string& sql) {
+  if (connection_ == nullptr || !is_open_) {
+    throw DatabaseError("Database is not open", SQLITE_MISUSE);
   }
-  return keyword;
-}
+  if (is_blank_statement(sql)) {
+    throw DatabaseError("No SQL statement to prepare (empty or comment only)", SQLITE_MISUSE);
+  }
 
-}  // namespace
+  sqlite3* handle = connection_->handle();
+  const int sql_length = checked_length(sql.size(), "The SQL statement");
+  const char* tail = nullptr;
+  sqlite3_stmt* raw_stmt = nullptr;
+  const int prepare_rc =
+      sqlite3_prepare_v2(handle, sql.c_str(), sql_length, &raw_stmt, &tail);
+  if (prepare_rc != SQLITE_OK) {
+    // SQLite leaves `raw_stmt` null on failure; the owner makes that a detail.
+    Statement prepared{raw_stmt};
+    throw_sql_error(handle, sql, prepare_rc);
+  }
+  // Owned here rather than finalised by hand on each failure path, so a throw
+  // from tail validation cannot leak the statement (and with it the connection,
+  // because `sqlite3_close_v2` defers a handle that still has statements).
+  Statement prepared{raw_stmt};
+  require_single_statement(tail);
+  // Read the metadata before handing the statement over: argument evaluation
+  // order is unspecified, and once the statement has moved out the owner no
+  // longer holds it.
+  const int parameter_count = sqlite3_bind_parameter_count(prepared.get());
+  // Same transfer as `scan()`: the statement is *moved* into the object that is
+  // being constructed, so if the construction throws -- a failing allocation, or
+  // the copy of `sql` that the statement keeps -- the parameter that received it
+  // is destroyed and finalises it. `prepared.release()` here would have handed a
+  // raw pointer to code that can still throw.
+  return std::make_unique<RepeatStatement>(connection_, std::move(prepared), sql,
+                                           parameter_count, changes_,
+                                           activity_observer_);
+}
 
 ResultSet SqliteDatabase::execute(const std::string& sql,
                                  const std::vector<SqlValue>& params) {
@@ -453,16 +726,38 @@ class ScriptCursor final : public ScriptScanner {
 };
 
 std::unique_ptr<ScriptScanner> SqliteDatabase::open_script(std::string sql) const {
-  if (handle_ == nullptr || !is_open_) {
+  record_activity("open_script", sql);
+  if (connection_ == nullptr || !is_open_) {
     throw DatabaseError("Database is not open", SQLITE_MISUSE);
   }
-  return std::make_unique<ScriptCursor>(handle_.get(), std::move(sql));
+  return std::make_unique<ScriptCursor>(connection_->handle(), std::move(sql));
 }
 
 bool SqliteDatabase::in_transaction() const noexcept {
-  if (handle_ == nullptr || !is_open_) return false;
+  record_activity("in_transaction", {});
+  if (connection_ == nullptr || !connection_->is_open() || !is_open_) return false;
   // autocommit is off exactly while a transaction is open.
-  return sqlite3_get_autocommit(handle_.get()) == 0;
+  return sqlite3_get_autocommit(connection_->handle()) == 0;
+}
+
+void SqliteDatabase::set_interruption_flag(const std::atomic<bool>* flag, int steps) noexcept {
+  if (connection_ == nullptr || !connection_->is_open()) return;
+  sqlite3_progress_handler(connection_->handle(), steps > 0 ? steps : 256,
+                           interruption_trampoline,
+                           const_cast<void*>(static_cast<const void*>(flag)));
+}
+
+int SqliteDatabase::unfinalised_statement_count() const noexcept {
+  if (connection_ == nullptr || !connection_->is_open()) return 0;
+  sqlite3* handle = connection_->handle();
+  int count = 0;
+  // SQLite keeps every unfinalised statement of a connection linked, so this is
+  // the backend's own account rather than an estimate.
+  for (sqlite3_stmt* stmt = sqlite3_next_stmt(handle, nullptr); stmt != nullptr;
+       stmt = sqlite3_next_stmt(handle, stmt)) {
+    ++count;
+  }
+  return count;
 }
 
 std::unique_ptr<Database> make_sqlite_database() {

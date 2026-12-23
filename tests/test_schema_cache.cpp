@@ -146,3 +146,192 @@ TEST_CASE("Absurd page sizes and page numbers are refused", "[pagination]") {
   const auto page = data.fetch_rows(request);
   REQUIRE(page.rows.empty());
 }
+
+TEST_CASE("A remembered filtered count is dropped with the table it belongs to",
+          "[cache][counts]") {
+  TempDatabase fixture{"cache_filtered_count"};
+  fixture.execute("CREATE TABLE a (v TEXT)");
+  fixture.execute("CREATE TABLE b (v TEXT)");
+  fixture.execute("INSERT INTO a (v) VALUES ('x'), ('y')");
+  fixture.execute("INSERT INTO b (v) VALUES ('x')");
+  dbexplorer::services::SchemaService service{fixture.get()};
+  dbexplorer::services::SchemaCache cache{service};
+
+  cache.remember_row_count("a", "x", 1);
+  REQUIRE(cache.memoised_row_count("a", "x") == 1);
+  // The same filter on a different table is a different answer.
+  REQUIRE_FALSE(cache.memoised_row_count("b", "x").has_value());
+
+  cache.invalidate_rows("a");
+  REQUIRE_FALSE(cache.memoised_row_count("a", "x").has_value());
+
+  // A filtered count is not cached under the unfiltered total: asking for the
+  // whole table still measures it.
+  REQUIRE(cache.row_count("b") == 1);
+  REQUIRE(cache.row_count("a") == 2);
+}
+
+TEST_CASE("Filter counts are keyed by the pair, not by a concatenation", "[cache][counts]") {
+  TempDatabase fixture{"cache_key_collision"};
+  fixture.execute("CREATE TABLE a (v TEXT)");
+  fixture.execute("CREATE TABLE ab (v TEXT)");
+  fixture.execute("INSERT INTO a (v) VALUES ('x'), ('y'), ('z')");
+  fixture.execute("INSERT INTO ab (v) VALUES ('x')");
+  dbexplorer::services::SchemaService service{fixture.get()};
+  dbexplorer::services::SchemaCache cache{service};
+
+  // Joining the two parts would give ("a", "bc") and ("ab", "c") the same key,
+  // and a remembered count would then be reported for the wrong question.
+  cache.remember_row_count("a", "bc", 3);
+  REQUIRE(cache.memoised_row_count("a", "bc") == 3);
+  REQUIRE_FALSE(cache.memoised_row_count("ab", "c").has_value());
+
+  cache.remember_row_count("ab", "c", 1);
+  REQUIRE(cache.memoised_row_count("ab", "c") == 1);
+  REQUIRE(cache.memoised_row_count("a", "bc") == 3);
+  REQUIRE(cache.filtered_count_entries() == 2);
+
+  // A filter that is a prefix of the table name is a different key too.
+  cache.remember_row_count("a", "b", 1);
+  REQUIRE(cache.filtered_count_entries() == 3);
+  REQUIRE(cache.memoised_row_count("a", "bc") == 3);
+}
+
+TEST_CASE("Invalidating one table's counts leaves every other key alone", "[cache][counts]") {
+  TempDatabase fixture{"cache_exact_invalidation"};
+  fixture.execute("CREATE TABLE a (v TEXT)");
+  fixture.execute("CREATE TABLE ab (v TEXT)");
+  fixture.execute("CREATE TABLE b (v TEXT)");
+  fixture.execute("INSERT INTO a (v) VALUES ('x'), ('y')");
+  fixture.execute("INSERT INTO ab (v) VALUES ('x')");
+  fixture.execute("INSERT INTO b (v) VALUES ('q'), ('r')");
+  CountingDatabase counting{fixture.get()};
+  dbexplorer::services::SchemaService service{counting};
+  dbexplorer::services::SchemaCache cache{service};
+
+  REQUIRE(cache.row_count("a") == 2);
+  REQUIRE(cache.row_count("ab") == 1);
+  cache.remember_row_count("a", "bc", 2);
+  cache.remember_row_count("ab", "c", 1);
+  cache.remember_row_count("b", "x", 0);
+
+  cache.invalidate_rows("a");
+
+  // Only ("a", ...) went: the entries whose names merely start with "a" are a
+  // different key and must survive.
+  REQUIRE_FALSE(cache.memoised_row_count("a", "bc").has_value());
+  REQUIRE(cache.memoised_row_count("ab", "c") == 1);
+  REQUIRE(cache.memoised_row_count("b", "x") == 0);
+  REQUIRE(cache.filtered_count_entries() == 2);
+
+  // The unfiltered total of "a" is measured again; "ab" is still served from the
+  // cache, so a table-specific invalidation does not cost another table a query.
+  const std::size_t statements = counting.statement_count();
+  REQUIRE(cache.row_count("a") == 2);
+  REQUIRE(counting.statement_count() > statements);
+  const std::size_t after_a = counting.statement_count();
+  REQUIRE(cache.row_count("ab") == 1);
+  REQUIRE(counting.statement_count() == after_a);
+}
+
+namespace {
+// Two tables with no trigger and no foreign key between them: a write to one of
+// them cannot change how many rows the other holds.
+void seed_unrelated_tables(TempDatabase& fixture) {
+  fixture.execute("CREATE TABLE quiet (id INTEGER PRIMARY KEY, v TEXT)");
+  fixture.execute("CREATE TABLE other (id INTEGER PRIMARY KEY, v TEXT)");
+  fixture.execute("INSERT INTO quiet (v) VALUES ('a'), ('b')");
+  fixture.execute("INSERT INTO other (v) VALUES ('c')");
+}
+}  // namespace
+
+TEST_CASE("A write to a table nothing else references drops only its counts",
+          "[cache][counts]") {
+  TempDatabase fixture{"cache_write_exact"};
+  seed_unrelated_tables(fixture);
+  dbexplorer::services::SchemaService service{fixture.get()};
+  dbexplorer::services::SchemaCache cache{service};
+
+  REQUIRE(cache.row_count("quiet") == 2);
+  REQUIRE(cache.row_count("other") == 1);
+  cache.remember_row_count("quiet", "a", 1);
+  cache.remember_row_count("other", "c", 1);
+
+  cache.invalidate_rows_after_write("quiet");
+
+  REQUIRE_FALSE(cache.memoised_row_count("quiet", "a").has_value());
+  REQUIRE(cache.memoised_row_count("other", "c") == 1);
+  REQUIRE(cache.row_count("other") == 1);
+  REQUIRE(cache.filtered_count_entries() == 1);
+}
+
+TEST_CASE("A trigger on the written table drops every remembered count",
+          "[cache][counts]") {
+  TempDatabase fixture{"cache_write_trigger"};
+  seed_unrelated_tables(fixture);
+  // The trigger writes to a table that is already cached, so dropping only the
+  // written table would leave the other one stale.
+  fixture.execute("CREATE TRIGGER quiet_other AFTER INSERT ON quiet BEGIN"
+                  " INSERT INTO other (v) VALUES ('from trigger'); END");
+  dbexplorer::services::SchemaService service{fixture.get()};
+  dbexplorer::services::SchemaCache cache{service};
+
+  REQUIRE(cache.row_count("quiet") == 2);
+  REQUIRE(cache.row_count("other") == 1);
+  cache.remember_row_count("other", "c", 1);
+
+  cache.invalidate_rows_after_write("quiet");
+
+  // Neither table can be trusted any more, so nothing is remembered.
+  REQUIRE(cache.filtered_count_entries() == 0);
+  REQUIRE_FALSE(cache.memoised_row_count("other", "c").has_value());
+}
+
+TEST_CASE("A foreign key declared after the first write is seen once the structure refreshes",
+          "[cache][counts]") {
+  TempDatabase fixture{"cache_fk_late"};
+  seed_unrelated_tables(fixture);
+  dbexplorer::services::SchemaService service{fixture.get()};
+  dbexplorer::services::SchemaCache cache{service};
+
+  cache.remember_row_count("quiet", "a", 1);
+  cache.remember_row_count("other", "c", 1);
+
+  // Nothing references `quiet` yet, so a write to it drops its own entries only.
+  cache.invalidate_rows_after_write("quiet");
+  REQUIRE(cache.memoised_row_count("other", "c") == 1);
+
+  // A foreign key can only be declared by DDL, and DDL refreshes the structure.
+  // The answer for the next write has to be read again rather than remembered.
+  fixture.execute("CREATE TABLE dependent (id INTEGER PRIMARY KEY,"
+                  " quiet_id INTEGER REFERENCES quiet (id) ON DELETE CASCADE)");
+  cache.invalidate();
+  cache.remember_row_count("other", "c", 1);
+  cache.invalidate_rows_after_write("quiet");
+  REQUIRE(cache.filtered_count_entries() == 0);
+}
+
+TEST_CASE("A foreign key pointing at the written table drops every remembered count",
+          "[cache][counts]") {
+  TempDatabase fixture{"cache_write_cascade"};
+  seed_unrelated_tables(fixture);
+  fixture.execute("CREATE TABLE dependent (id INTEGER PRIMARY KEY,"
+                  " quiet_id INTEGER REFERENCES quiet (id) ON DELETE CASCADE)");
+  dbexplorer::services::SchemaService service{fixture.get()};
+  dbexplorer::services::SchemaCache cache{service};
+
+  REQUIRE(cache.row_count("quiet") == 2);
+  REQUIRE(cache.row_count("dependent") == 0);
+  cache.remember_row_count("dependent", "quiet_id", 0);
+
+  cache.invalidate_rows_after_write("quiet");
+
+  REQUIRE(cache.filtered_count_entries() == 0);
+  REQUIRE_FALSE(cache.memoised_row_count("dependent", "quiet_id").has_value());
+
+  // Nothing references the referencing table itself.
+  REQUIRE(service.is_referenced_by_foreign_key("dependent") == false);
+  // The comparison is case insensitive, the way SQLite compares the target a
+  // foreign key names.
+  REQUIRE(service.is_referenced_by_foreign_key("QUIET") == true);
+}

@@ -16,7 +16,13 @@ vendored copy that is committed to this repository.
 - macOS 15.7.2 on x86_64, Apple clang 17, CMake 3.31.9, Homebrew prefix
   `/usr/local`: ftxui 7.0.3, nlohmann-json 3.12.0, SQLite3 from the macOS SDK.
   Debug, Release, sanitizer and no-UI configurations all build and pass.
-- The project requires CMake ≥ 3.20 and a C++20 compiler (Clang or GCC).
+- The project requires CMake ≥ 3.21 and a C++20 compiler (Clang or GCC). 3.21 is
+  the release that reads the preset schema version this project ships; the
+  advertised minimum and the preset file are kept aligned deliberately.
+- FTXUI was verified against the 7.x component API. `find_package` reports a
+  version where the package provides one, and CMake warns at configure time when
+  it is outside 7.x; the warning is not a claim that other versions fail, only
+  that nothing here has been run against them.
 
 ## Untested platforms
 
@@ -24,7 +30,9 @@ These combinations are *not* verified and should be treated as unknown, not as
 "probably fine":
 
 - Apple Silicon macOS (arm64) — the CI workflow targets it (`macos-14`) but no
-  local run has been made on this machine, which is Intel only.
+  run has been recorded for this repository, and the machine used for
+  development is Intel only. The workflow being present is not evidence that the
+  job passes.
 - Linux (any distribution) — FTXUI and nlohmann-json are expected from the
   distribution packages; nothing here has been run on Linux.
 - Windows — untested; the build assumes a POSIX shell for `tests/cli_check.sh`.

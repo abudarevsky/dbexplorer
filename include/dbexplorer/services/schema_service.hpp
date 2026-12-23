@@ -38,6 +38,15 @@ class SchemaService {
   // Exact row count for a table or view.
   [[nodiscard]] long long count_rows(const std::string& name) const;
 
+  // True when another object declares a foreign key that points at `table`.
+  //
+  // Such a constraint is the only declared way for a write to `table` to change
+  // rows somewhere else without a trigger: `ON DELETE CASCADE`, `ON UPDATE`,
+  // `SET NULL` and deferred checks all rewrite the referencing table inside the
+  // same statement. Row-count caches need to know, because invalidating one table
+  // would then leave another one stale.
+  [[nodiscard]] bool is_referenced_by_foreign_key(const std::string& table) const;
+
   // SQLite identifier quoting, exposed because the services and the SQL editor
   // need the same rules (prevents injection through object names).
   [[nodiscard]] static std::string quote_identifier(const std::string& name);

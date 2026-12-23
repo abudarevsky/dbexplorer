@@ -21,6 +21,11 @@ namespace table_layout {
 [[nodiscard]] int cell_width_at(std::string_view text, std::size_t offset);
 // Total display width of `text`, in cells.
 [[nodiscard]] std::size_t text_cells(std::string_view text);
+// Bytes of the code point that starts at `text[offset]`, clamped to the end of
+// `text`. Highlighting or splitting a string anywhere but at a value this returns
+// cuts a character in half: four bytes is three characters in ASCII and part of a
+// CJK glyph.
+[[nodiscard]] std::size_t code_point_length(std::string_view text, std::size_t offset);
 // Prefix of `text` that fits in `cells`, cut on a code point boundary.
 [[nodiscard]] std::string truncate_to_cells(std::string_view text, std::size_t cells);
 // `text` padded or aligned to exactly `cells` cells.

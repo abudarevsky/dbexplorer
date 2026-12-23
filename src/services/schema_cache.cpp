@@ -1,5 +1,9 @@
 #include "dbexplorer/services/schema_cache.hpp"
 
+#include <utility>
+
+#include "dbexplorer/database/database_error.hpp"
+
 namespace dbexplorer::services {
 
 const std::vector<models::ObjectInfo>& SchemaCache::objects() const {
@@ -57,11 +61,85 @@ long long SchemaCache::row_count(const std::string& table) const {
   return inserted.first->second;
 }
 
+std::optional<long long> SchemaCache::memoised_row_count(
+    const std::string& table, const std::string& filter) const {
+  if (filter.empty()) return row_count(table);
+  const FilteredCountKey key{table, filter};
+  const auto existing = filtered_counts_.find(key);
+  if (existing == filtered_counts_.end()) {
+    ++misses_;
+    return std::nullopt;
+  }
+  ++hits_;
+  return existing->second;
+}
+
+void SchemaCache::remember_row_count(const std::string& table,
+                                     const std::string& filter,
+                                     long long count) {
+  if (filter.empty()) return;
+  const FilteredCountKey key{table, filter};
+  const auto existing = filtered_counts_.find(key);
+  if (existing != filtered_counts_.end()) {
+    existing->second = count;
+    return;
+  }
+  // Bounded: typing through many filters must not grow it without limit, and a
+  // forgotten filtered count is cheap to measure again.
+  if (filtered_counts_.size() >= kFilteredCountLimit) filtered_counts_.clear();
+  filtered_counts_.emplace(std::move(key), count);
+}
+
 bool SchemaCache::has_unique_index_on(const std::string& table,
                                       const std::vector<std::string>& columns) const {
   // Cheap enough to recompute and safe to keep out of the mutable cache: it is
   // only asked about keys during editing, never while rendering.
   return service_.has_unique_index_on(table, columns);
+}
+
+void SchemaCache::invalidate_rows(const std::string& table) {
+  row_counts_.erase(table);
+  // Compared component by component: a prefix test on a joined key would drop
+  // every table whose name merely starts with this one.
+  for (auto it = filtered_counts_.begin(); it != filtered_counts_.end();) {
+    if (it->first.table == table) {
+      it = filtered_counts_.erase(it);
+    } else {
+      ++it;
+    }
+  }
+}
+
+void SchemaCache::invalidate_rows_after_write(const std::string& table) {
+  bool indirect = false;
+  try {
+    // A trigger on the written table, or any declared foreign key pointing at it,
+    // can rewrite rows of another table inside the same statement. Both are read
+    // from SQLite rather than guessed; when that read fails the spread is unknown,
+    // so the conservative answer is taken.
+    indirect = !service_.list_triggers_for(table).empty() ||
+               referenced_by_foreign_key(table);
+  } catch (const database::DatabaseError&) {
+    indirect = true;
+  }
+  if (indirect) {
+    invalidate_row_counts();
+    return;
+  }
+  invalidate_rows(table);
+}
+
+bool SchemaCache::referenced_by_foreign_key(const std::string& table) {
+  const auto known = referenced_by_fk_.find(table);
+  if (known != referenced_by_fk_.end()) return known->second;
+  const bool referenced = service_.is_referenced_by_foreign_key(table);
+  referenced_by_fk_.emplace(table, referenced);
+  return referenced;
+}
+
+void SchemaCache::invalidate_row_counts() {
+  row_counts_.clear();
+  filtered_counts_.clear();
 }
 
 void SchemaCache::invalidate() {
@@ -70,7 +148,9 @@ void SchemaCache::invalidate() {
   schemas_.clear();
   indexes_.clear();
   triggers_.clear();
+  referenced_by_fk_.clear();
   row_counts_.clear();
+  filtered_counts_.clear();
 }
 
 }  // namespace dbexplorer::services

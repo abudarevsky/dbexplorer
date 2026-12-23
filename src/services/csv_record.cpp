@@ -26,12 +26,56 @@ bool CsvRecordReader::next(CsvRecord& out) {
   std::size_t field_index = 0;  // number of fields already finished
   std::size_t record_bytes = 0;
 
+  // The one bound check. Every accounting point below funnels through it, so
+  // no consumed byte — and no record exit — can bypass the limits.
+  auto check_size = [&]() {
+    if (field.size() > options_.max_field_bytes) {
+      throw CsvError("Field " + std::to_string(field_index + 1) + " of record " +
+                         std::to_string(out.start_line) + " exceeds the allowed size of " +
+                         std::to_string(options_.max_field_bytes) + " bytes",
+                     CsvError::Kind::TooLarge, out.start_line, field_index + 1);
+    }
+    if (record_bytes > options_.max_record_bytes) {
+      throw CsvError("Record " + std::to_string(out.start_line) + " exceeds the " +
+                         "allowed size of " + std::to_string(options_.max_record_bytes) +
+                         " bytes",
+                     CsvError::Kind::TooLarge, out.start_line, field_index + 1);
+    }
+    if (field_index >= options_.max_fields) {
+      throw CsvError("Record " + std::to_string(out.start_line) + " has more than " +
+                         std::to_string(options_.max_fields) + " field(s)",
+                     CsvError::Kind::TooLarge, out.start_line, field_index + 1);
+    }
+  };
+
+  // The one accounting point: every consumed byte is charged here exactly once
+  // and checked here. Delimiters, quote characters, CRLF and newlines inside a
+  // quoted field are input bytes too. Payload bytes are charged by this same
+  // call when they are consumed; appending them to the field never charges a
+  // second time.
+  auto take = [&]() {
+    const int c = stream_.get();
+    if (c != kEof) {
+      ++record_bytes;
+      check_size();
+    }
+    return c;
+  };
+
   while (true) {
-    int c = stream_.get();
+    // Fresh accounting for the upcoming line. A blank line is skipped, not
+    // read as a record, so its bytes must not inherit — or trip — the previous
+    // record's counters; the first byte of a real record is charged by the
+    // take() below, which leaves record_bytes at exactly one.
+    record_bytes = 0;
+    field.clear();
+    field_index = 0;
+
+    int c = take();
     if (c == kEof) return false;
     // Treat CRLF as one line ending so a blank CRLF line is still blank.
     if (c == '\r' && stream_.peek() == '\n') {
-      stream_.get();
+      take();
       c = '\n';
     }
     if (c == '\n') {  // blank line: skipped, not an empty record
@@ -42,21 +86,8 @@ bool CsvRecordReader::next(CsvRecord& out) {
     // `line` already names the line the first character belongs to.
     out.start_line = line;
     out.end_line = line;
-    record_bytes = 0;
-    field.clear();
-    field_index = 0;
-
-    auto check_size = [&]() {
-      if (field.size() > options_.max_field_bytes ||
-          record_bytes > options_.max_record_bytes) {
-        throw CsvError("Record " + std::to_string(out.start_line) + " exceeds the " +
-                           "allowed size of " + std::to_string(options_.max_record_bytes) +
-                           " bytes",
-                       CsvError::Kind::TooLarge, out.start_line, field_index + 1);
-      }
-    };
     auto end_line = [&](int ch) {
-      if (ch == '\r' && stream_.peek() == '\n') stream_.get();
+      if (ch == '\r' && stream_.peek() == '\n') take();
       out.end_line = line;
       ++line;
       if (stream_.bad()) {
@@ -72,28 +103,28 @@ bool CsvRecordReader::next(CsvRecord& out) {
           if (c == '"') {
             // The opening quote is consumed here; `c` becomes the first byte of
             // the quoted field.
-            c = stream_.get();
+            c = take();
             state = State::InQuoted;
             break;
           }
           state = State::InUnquoted;
           [[fallthrough]];
         case State::InUnquoted:
-          if (c == kEof) {
-            out.fields.push_back(field);
-            return true;
+          if (c == kEof) {  // end of input ends the record without a line end
+            done = true;
+            break;
           }
           if (c == ',') {
             out.fields.push_back(std::move(field));
             field.clear();
             ++field_index;
-            ++record_bytes;
-            c = stream_.get();
+            // A delimiter is syntax, so it is charged and checked like any
+            // other input byte; the take() below does both.
+            c = take();
             state = State::StartField;
             break;
           }
           if (is_line_end(c)) {
-            out.fields.push_back(std::move(field));
             end_line(c);
             done = true;
             break;
@@ -105,9 +136,7 @@ bool CsvRecordReader::next(CsvRecord& out) {
                            CsvError::Kind::Malformed, out.start_line, field_index + 1);
           }
           field += static_cast<char>(c);
-          ++record_bytes;
-          check_size();
-          c = stream_.get();
+          c = take();
           break;
         case State::InQuoted:
           if (c == kEof) {
@@ -116,43 +145,37 @@ bool CsvRecordReader::next(CsvRecord& out) {
                            CsvError::Kind::Malformed, out.start_line, field_index + 1);
           }
           if (c == '"') {
-            if (stream_.peek() == '"') {  // doubled quote
+            if (stream_.peek() == '"') {  // doubled quote: two input bytes
               field += '"';
-              record_bytes += 2;
-              check_size();
-              stream_.get();
-              c = stream_.get();
+              take();  // the second quote of the pair
+              c = take();
               break;
             }
-            c = stream_.get();
+            c = take();
             state = State::AfterQuote;
             break;
           }
           if (c == '\n') ++line;  // newlines inside a quoted field
           field += static_cast<char>(c);
-          ++record_bytes;
-          check_size();
-          c = stream_.get();
+          c = take();
           break;
         case State::AfterQuote:
           if (c == ',') {
             out.fields.push_back(std::move(field));
             field.clear();
             ++field_index;
-            ++record_bytes;
-            c = stream_.get();
+            c = take();
             state = State::StartField;
             break;
           }
           if (is_line_end(c)) {
-            out.fields.push_back(std::move(field));
             end_line(c);
             done = true;
             break;
           }
-          if (c == kEof) {
-            out.fields.push_back(std::move(field));
-            return true;
+          if (c == kEof) {  // end of input right after a closing quote
+            done = true;
+            break;
           }
           throw CsvError("Record " + std::to_string(out.start_line) + ", field " +
                              std::to_string(field_index + 1) +
@@ -160,6 +183,12 @@ bool CsvRecordReader::next(CsvRecord& out) {
                          CsvError::Kind::Malformed, out.start_line, field_index + 1);
       }
     }
+    // The one record exit: every path above lands here, so the bounds are
+    // checked even when the file ends mid-record — the last payload byte of an
+    // unterminated field is accounted here — before the final field is moved
+    // out and the string is no longer readable.
+    check_size();
+    out.fields.push_back(std::move(field));
     return true;
   }
 }

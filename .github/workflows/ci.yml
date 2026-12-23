@@ -2,7 +2,15 @@ name: CI
 
 # Verification is reproducible: every job uses the CMake presets from
 # CMakePresets.json, so a failure here can be reproduced with the same commands
-# that are documented in docs/phase-12/notes.md.
+# that are documented in docs/development.md.
+#
+# The checks below verify the *generated* build after configure and build:
+# the core-only dependency check inspects generated compile/link dependencies
+# (scripts/check-core-only-deps.sh), registered label regressions fail when a
+# label selects no tests, and the no-tests job asserts application-only output.
+#
+# These jobs are configured, not observed: no CI run has been recorded for this
+# repository yet. docs/dependencies.md says the same about the platforms.
 on:
   push:
   pull_request:
@@ -19,31 +27,115 @@ jobs:
           - name: macOS arm64 (release)
             os: macos-14
             preset: release
+            labels: pty fault process
           # Intel: the same configuration on x86_64.
           - name: macOS x86_64 (release)
             os: macos-15-intel
             preset: release
+            labels: pty fault process
           # Debug build with the sanitizers, which is the gate every phase must
           # pass in addition to the normal build.
           - name: macOS arm64 (sanitizers)
             os: macos-14
             preset: sanitize
-          # The core library and its tests must configure and run without FTXUI.
+            labels: pty fault process
+          # The core library and its tests must configure, build and pass
+          # without FTXUI. Its pty selection is legitimately empty (the pty
+          # driver needs the UI executable), so it is not a required label here.
           - name: macOS arm64 (core only, no FTXUI)
             os: macos-14
             preset: core-only
+            labels: fault process
+            disable_ftxui: true
+          # The application must build with no tests registered and no test
+          # artifacts generated.
+          - name: macOS arm64 (no tests, app only)
+            os: macos-14
+            preset: no-tests
+            app_only: true
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
 
+      # The core-only job must configure without FTXUI, so it does not install
+      # it: a job that installs the thing it claims to prove absent proves
+      # nothing. nlohmann-json is needed by every configuration.
       - name: Install dependencies
+        if: ${{ !matrix.disable_ftxui }}
         run: brew install ftxui nlohmann-json
 
+      - name: Install core dependencies only
+        if: ${{ matrix.disable_ftxui }}
+        run: brew install nlohmann-json
+
       - name: Configure
-        run: cmake --preset ${{ matrix.preset }}
+        run: |
+          if [ "${{ matrix.disable_ftxui }}" = true ]; then
+            cmake --preset ${{ matrix.preset }} -DCMAKE_DISABLE_FIND_PACKAGE_ftxui=TRUE
+          else
+            cmake --preset ${{ matrix.preset }}
+          fi
 
       - name: Build
         run: cmake --build --preset ${{ matrix.preset }} -j
 
+      # The core-only claim, checked against the generated build *after* it was
+      # configured and built: expected artifacts must exist (a check that ran
+      # before the build would see nothing and pass), and the generated compile
+      # and link dependencies must never mention ftxui. The CMake cache is not
+      # grepped: it names ftxui in CMAKE_DISABLE_FIND_PACKAGE_ftxui itself.
+      - name: Verify core-only generated dependencies
+        if: ${{ matrix.disable_ftxui }}
+        run: scripts/check-core-only-deps.sh "build/${{ matrix.preset }}"
+
+      # Application-only output: the executable exists, nothing test-shaped was
+      # generated, no tests are registered, and no test target is offered.
+      - name: Verify application-only output
+        if: ${{ matrix.app_only }}
+        run: |
+          set -eu
+          bd="build/${{ matrix.preset }}"
+          test -x "$bd/dbexplorer"
+          for artifact in dbexplorer_core_tests dbexplorer_ui_tests \
+                          dbexplorer_history_writer dbexplorer_pty_driver \
+                          libdbexplorer_catch2.a; do
+            if [ -e "$bd/$artifact" ]; then
+              echo "unexpected test artifact in application-only build: $artifact" >&2
+              exit 1
+            fi
+          done
+          ctest --test-dir "$bd" -N > "$bd/test-inventory.txt"
+          if ! grep -Eq '^Total Tests: 0$' "$bd/test-inventory.txt"; then
+            echo "application-only build registered tests" >&2
+            cat "$bd/test-inventory.txt" >&2
+            exit 1
+          fi
+          cmake --build "$bd" --target help > "$bd/build-targets.txt"
+          if grep -Eq 'dbexplorer_(core_tests|ui_tests|catch2|history_writer|pty_driver)' \
+             "$bd/build-targets.txt"; then
+            echo "unexpected test target in application-only build" >&2
+            exit 1
+          fi
+
       - name: Test
+        if: ${{ !matrix.app_only }}
         run: ctest --preset ${{ matrix.preset }} --output-on-failure
+
+      # The registered label regressions (pty, fault, process) run here too,
+      # and a label that selects no tests is a failure, not a pass: a required
+      # regression cannot silently skip.
+      - name: Run registered label regressions
+        if: ${{ !matrix.app_only }}
+        run: |
+          set -eu
+          for label in ${{ matrix.labels }}; do
+            bd="build/${{ matrix.preset }}"
+            inventory="$bd/${label}-inventory.txt"
+            ctest --test-dir "$bd" -N -L "$label" > "$inventory"
+            if ! grep -Eq '^Total Tests: [1-9][0-9]*$' "$inventory"; then
+              echo "label '$label' selected no tests in $bd" >&2
+              cat "$inventory" >&2
+              exit 1
+            fi
+            ctest --test-dir "$bd" -L "$label" --no-tests=error --output-on-failure
+          done

@@ -52,7 +52,7 @@ export PATH="$HOME/.local/tools/cmake-3.31.9-macos-universal/CMake.app/Contents/
 cmake -S . -B build -DCMAKE_PREFIX_PATH=/usr/local
 cmake --build build -j
 ctest --test-dir build --output-on-failure     # 89 test cases, 389 assertions
-./build/dbexplorer_tests
+./build/dbexplorer_tests   # historical: that target no longer exists; see docs/development.md
 # sanitizer gate
 cmake --build build/sanitize -j && ctest --test-dir build/sanitize --output-on-failure
 ```
